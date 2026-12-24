@@ -1,6 +1,10 @@
 import { expect, test } from 'claude-code/testing'
 
-import { emptyRepo, flatten, gitKindOfFile, parentOf, parseGitVersion, parseStatus, supportsRichText, actionHref, actionOf, parseCommitLines, parseChangedFiles, elapsed, parseAheadBehind, isNetworkPath, ancestorsOf, isHomeOrDriveRoot, clean, configValues, allFilterNames, filterOffArgs, shorten, subtreeCounts, untrustedFilters, visibleRows } from '../hooks/tree'
+import {
+  actionHref, actionOf, allFilterNames, ancestorsOf, clean, configValues, elapsed, emptyRepo, filterOffArgs, flatten, gitKindOfFile, innermostHolder,
+  isHomeOrDriveRoot, isNetworkPath, joinPath, parentOf, parseAheadBehind, parseChangedFiles, parseCommitLines, parseGitVersion, parseNumstat, parseStatus,
+  pathFrom, pathKey, shorten, shownPath, shownUpstream, subtreeCounts, supportsRichText, untrustedFilters, visibleRows,
+} from '../hooks/tree'
 import type { RawNode } from '../hooks/tree'
 
 const repo = (path: string, children: RawNode[] = []): RawNode => ({
@@ -77,19 +81,8 @@ test('parsers', async () => {
   expect(actionHref('/home/me/x', 'copy')).toBe('file:///home/me/x#copy')
   expect(actionOf(actionHref('D:\\x', 'copy'))).toBe('copy')
   expect(actionOf('https://example.com')).toBeNull()
-  expect(parseCommitLines('a1a1\x00a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1\x00subj\x002 h ago\x00me\x00\nb2b2\x00b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2\x00other\x003 d ago\x00you\x00')).toEqual([
-    { hash: 'a1a1', full: 'a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1a1', subject: 'subj', age: '2 h ago', author: 'me' },
-    { hash: 'b2b2', full: 'b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2b2', subject: 'other', age: '3 d ago', author: 'you' },
-  ])
-  expect(parseChangedFiles(' M a.ts\x00R  new.ts\x00old.ts\x00?? c.md\x00')).toEqual([
-    { code: ' M', path: 'a.ts', raw: 'a.ts' },
-    { code: 'R ', path: 'new.ts', raw: 'new.ts' },
-    { code: '??', path: 'c.md', raw: 'c.md' },
-  ])
-  // a subject holding the old separators cannot forge a second commit any more
-  expect(parseCommitLines('aaaa\x00aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\x00real\x1e\ndeadbee\x1fdddddddddddddddddddddddddddddddddddddddd\x1ffake\x00now\x00me\x00').length).toBe(1)
-  // a record whose hashes are not hex is dropped
-  expect(parseCommitLines('zz\x00zz\x00s\x00a\x00b\x00')).toEqual([])
+  expect(s.head).toBe('')
+  expect(parseStatus(`# branch.oid ${'ab'.repeat(20)}\n# branch.head main`, emptyRepo()).head).toBe('ab'.repeat(20))
   // trusted global drivers are listed too, so they can be switched off for status
   // only the person's own drivers are switched off; local ones make status skip instead
   expect(allFilterNames('system\tfilter.lfs.clean\nglobal\tfilter.lfs.process\nlocal\tfilter.x.y.smudge')).toEqual(['lfs'])
@@ -104,8 +97,6 @@ test('parsers', async () => {
   expect(clean('a\u00adb\u3164c\u2028d\u{e0041}e\ufe0f')).toBe('abcde')
   expect(shorten('😀'.repeat(10), 4)).toBe('😀😀😀…')
   expect(() => actionHref('D:\\x\ud800y', 'scan')).not.toThrow()
-  // a worktree-side rename is followed by its original path too
-  expect(parseChangedFiles(' R new.ts\x00old.ts\x00 M a.ts\x00').map(f => f.path)).toEqual(['new.ts', 'a.ts'])
   expect(parseAheadBehind('3\t5\n')).toEqual({ ahead: 3, behind: 5 })
   expect(parseAheadBehind('fatal: no upstream')).toBeNull()
   expect(isNetworkPath('\\\\host\\share\\.git')).toBe(true)
@@ -127,9 +118,74 @@ test('parsers', async () => {
   // a quoted, escaped share is still seen as a share by the loose reading
   expect(isNetworkPath(configValues('[core]\n\tworktree = "\\\\\\\\h\\\\s"\n')[0]!.loose)).toBe(true)
   expect(isNetworkPath('\\??\\UNC\\h\\s')).toBe(true)
-  expect(elapsed(0, 59 * 60_000)).toEqual({ value: 59, unit: 'm' })
-  expect(elapsed(0, 3 * 3_600_000)).toEqual({ value: 3, unit: 'h' })
-  expect(elapsed(0, 72 * 3_600_000)).toEqual({ value: 3, unit: 'd' })
+})
+
+const A = 'a1'.repeat(20)
+const B = 'b2'.repeat(20)
+const record = (...fields: string[]) => `${fields.join('\0')}\0`
+
+test('commits are read field by field, so no message can pass for another commit', () => {
+  expect(parseCommitLines(`${record('a1a1', A, B, 'subj', '1700000000', 'me')}\n${record('b2b2', B, '', 'other', '1600000000', 'you')}`)).toEqual([
+    { hash: 'a1a1', full: A, parents: [B], subject: 'subj', at: 1_700_000_000, author: 'me' },
+    { hash: 'b2b2', full: B, parents: [], subject: 'other', at: 1_600_000_000, author: 'you' },
+  ])
+  // separators an older format used, inside a subject
+  const forged = record('a1a1', A, '', `real\x1e\ndeadbee\x1f${'d'.repeat(40)}\x1ffake`, '1', 'me')
+  expect(parseCommitLines(forged)).toHaveLength(1)
+  // a record whose hashes are not hex ends the reading
+  expect(parseCommitLines(record('zz', 'zz', '', 's', '1', 'b'))).toEqual([])
+  expect(parseCommitLines(record('a1a1', A, '--upload-pack=x', 's', '1', 'b'))).toEqual([])
+  expect(parseCommitLines('')).toEqual([])
+})
+
+test('changed files and their line counts meet by path, renamed and binary ones too', () => {
+  const none = { added: null, removed: null }
+  expect(parseChangedFiles(' M a.ts\0R  new.ts\0old.ts\0?? c.md\0')).toEqual([
+    { code: ' M', path: 'a.ts', raw: 'a.ts', ...none },
+    { code: 'R ', path: 'new.ts', raw: 'new.ts', ...none },
+    { code: '??', path: 'c.md', raw: 'c.md', ...none },
+  ])
+  // a rename in the working folder is followed by its original path too
+  expect(parseChangedFiles(' R new.ts\0old.ts\0 M a.ts\0').map(f => f.path)).toEqual(['new.ts', 'a.ts'])
+  // what git 2.52 writes for a binary file, an edited one, a renamed one and one with a tab in its name
+  expect([...parseNumstat('-\t-\tbin.dat\0' + '1\t2\tkeep.txt\0' + '3\t0\t\0old.txt\0new.txt\0' + '-\t-\t\0o.png\0n.png\0' + '4\t5\ta\tb.txt\0')]).toEqual([
+    ['keep.txt', { added: 1, removed: 2 }],
+    ['new.txt', { added: 3, removed: 0 }],
+    ['a\tb.txt', { added: 4, removed: 5 }],
+  ])
+  expect(parseNumstat('').size).toBe(0)
+  expect(parseNumstat('1\t0\t\0').size).toBe(0)
+})
+
+test('a length of time is said in one unit', () => {
+  const H = 3_600_000
+  const D = 24 * H
+  const said = (ms: number) => { const { value, unit } = elapsed(0, ms); return `${value}${unit}` }
+  expect([-5, 59 * 60_000, 3 * H, 23 * H, 3 * D, 13 * D, 14 * D, 60 * D, 61 * D, 364 * D, 365 * D, 900 * D].map(said)).toEqual([
+    '0m', '59m', '3h', '23h', '3d', '13d', '2w', '8w', '2mo', '11mo', '1y', '2y',
+  ])
+})
+
+test('paths: joined as the folder writes its own, compared without case, shown with slashes', () => {
+  expect(joinPath('D:\\ws', 'app')).toBe('D:\\ws\\app')
+  expect(joinPath('D:/ws', 'app')).toBe('D:/ws/app')
+  expect(joinPath('D:\\', 'ws')).toBe('D:\\ws')
+  expect(joinPath('/ws', 'a\\b')).toBe('/ws/a\\b')
+  expect(shownPath('D:\\ws\\app')).toBe('D:/ws/app')
+  expect(shownPath('/ws/a\\b')).toBe('/ws/a\\b')
+  expect(pathKey('D:\\WS\\App\\')).toBe('d:/ws/app')
+  const folders = ['D:/ws', 'D:/ws/app', 'D:/ws/app-two']
+  expect(innermostHolder('d:\\ws\\app\\src\\a.ts', folders)).toBe('D:/ws/app')
+  expect(innermostHolder('D:/ws/app-two/a.ts', folders)).toBe('D:/ws/app-two')
+  expect(innermostHolder('D:/ws', folders)).toBe('D:/ws')
+  expect(innermostHolder('E:/ws/app/a.ts', folders)).toBe('')
+  expect(pathFrom('D:\\ws\\', 'D:\\ws\\apps\\web')).toBe('apps/web')
+  expect(pathFrom('D:/ws', 'D:/ws')).toBe('ws')
+  // the remote alone when the branch has the same name there
+  expect(shownUpstream('origin/main', 'main')).toBe('origin')
+  expect(shownUpstream('origin/feat/x', 'feat/x')).toBe('origin')
+  expect(shownUpstream('origin/feat/main', 'main')).toBe('origin/feat/main')
+  expect(shownUpstream('origin/trunk', 'main')).toBe('origin/trunk')
 })
 
 test('the session folder is anchored to the repository it sits in, never a home or drive top', () => {

@@ -1,43 +1,45 @@
 import { atom, read, update } from 'claude-code'
-import type { EngineInterface, Register, RenderChildren, TextProps, UiPressArgument } from 'claude-code'
+import type { EngineInterface, Register, UiPressArgument } from 'claude-code'
 
-import type { RepoDetail, RepoInfo, ScanInfo, TreeNode } from '../types'
+import type { Activity, RepoDetail, RepoInfo, ScanInfo, TreeNode } from '../types'
+import { ACTIVITY_MAX_COMMITS, activitySince, asOne, countCommits, dayNumber, parseDatedCommits, recentDays } from './activity'
+import type { DatedCommit } from './activity'
+import { bandView } from './band'
+import type { Ask, BandModel } from './band'
+import { STRINGS, toLang } from './i18n'
+import type { Strings } from './i18n'
+import { paneView } from './pane'
 import {
+  allFilterNames,
+  ancestorsOf,
   baseName,
   clean,
+  configValues,
   emptyRepo,
+  filterOffArgs,
   flatten,
   gitKindOfFile,
+  innermostHolder,
   isDirty,
-  needsAttention,
-  joinPath,
-  MIN_GIT,
-  parentOf,
-  parseGitVersion,
-  parseStatus,
-  supportsRichText,
-  actionHref,
-  actionOf,
-  elapsed,
-  isNetworkPath,
-  ancestorsOf,
   isHomeOrDriveRoot,
-  configValues,
-  allFilterNames,
-  filterOffArgs,
-  shorten,
+  isNetworkPath,
+  isUnread,
+  joinPath,
+  parentOf,
   parseAheadBehind,
   parseChangedFiles,
   parseCommitLines,
-  subtreeCounts,
+  parseGitVersion,
+  parseNumstat,
+  parseStatus,
+  pathFrom,
+  pathKey,
+  shorten,
+  supportsRichText,
   untrustedFilters,
-  visibleRows,
 } from './tree'
 import type { RawNode } from './tree'
-import { STRINGS, toLang } from './i18n'
-import { ICONS, statusBar } from './icons'
-import type { IconName } from './icons'
-import type { Strings } from './i18n'
+import type { Els } from './ui'
 
 const PANE = 'git-workspace'
 // the strings of the language chosen in the plugin's settings (English by default)
@@ -49,49 +51,64 @@ let richText = false
 // and session.start scans first)
 let skippedRepos: Set<string> = new Set()
 const STORE_RECENT = 'recentRoots'
+const STORE_BAND_OFF = 'isBandOff'
 const REFRESH_MS = 60_000
+/** How long after a command, and after an edit, the pane reads again. */
+const AFTER_COMMAND_MS = 1500
+const AFTER_EDIT_MS = 700
 const GIT_CONCURRENCY = 6
 const FS_CONCURRENCY = 8
 const MAX_VISITED = 5000
 const DEFAULT_DEPTH = 4
-/** Below this many columns the header and each row stack instead of sharing a line. */
-const NARROW_COLUMNS = 48
+/** The days in the strip above the chat box. */
+const STRIP_DAYS = 14
 const SKIP_DIRS = new Set([
   'node_modules', 'vendor', 'venv', '__pycache__', 'target', 'dist', 'build', 'out', 'obj', 'Pods',
   '$RECYCLE.BIN', 'System Volume Information',
 ])
 
-const nodes = atom({ plugin: 'git-workspace', key: 'nodes' } as const, [], { shape: 'nodes-1' })
+const nodes = atom({ plugin: 'git-workspace', key: 'nodes' } as const, [], { shape: 'nodes-2' })
 const scan = atom(
   { plugin: 'git-workspace', key: 'scan' } as const,
   {
-    root: '', isRootRepo: false, rootRepo: null, sessionDir: '', isScanning: false,
+    root: '', isRootRepo: false, rootRepo: null, sessionDir: '',
     scannedAt: 0, visited: 0, isTruncated: false, error: '', gitVersion: '', gitProblem: '',
   },
-  { shape: 'scan-3' },
+  { shape: 'scan-4' },
 )
+const activity = atom({ plugin: 'git-workspace', key: 'activity' } as const, {}, { shape: 'activity-2' })
 const onlyDirty = atom({ plugin: 'git-workspace', key: 'onlyDirty' } as const, false)
 const collapsed = atom({ plugin: 'git-workspace', key: 'collapsed' } as const, [], { shape: 'collapsed-1' })
 const rootChoice = atom({ plugin: 'git-workspace', key: 'root' } as const, '')
 const maxDepth = atom({ plugin: 'git-workspace', key: 'maxDepth' } as const, DEFAULT_DEPTH)
 const isEditingRoot = atom({ plugin: 'git-workspace', key: 'isEditingRoot' } as const, false)
 const openRepo = atom({ plugin: 'git-workspace', key: 'openRepo' } as const, '')
-const detail = atom({ plugin: 'git-workspace', key: 'detail' } as const, null, { shape: 'detail-1' })
+const detail = atom({ plugin: 'git-workspace', key: 'detail' } as const, null, { shape: 'detail-2' })
+const isBusy = atom({ plugin: 'git-workspace', key: 'isBusy' } as const, false)
+const isBandOn = atom({ plugin: 'git-workspace', key: 'isBandOn' } as const, false)
+const touched = atom({ plugin: 'git-workspace', key: 'touched' } as const, '')
+const lines = atom({ plugin: 'git-workspace', key: 'lines' } as const, null, { shape: 'lines-1' })
 
 type Engine = EngineInterface
 
+/** Whether two stored values say the same, so a refresh that finds nothing new redraws nothing. */
+const isSame = (a: unknown, b: unknown) => JSON.stringify(a) === JSON.stringify(b)
+
+const samePath = (a: string, b: string) => pathKey(a) === pathKey(b)
+
 // ---------------------------------------------------------------- git
 //
-// The only program this mod runs is the local `git`, read-only, with these four
-// fixed commands. Scanned repositories are untrusted, so every call switches off
-// each config setting that could make git start another program (fsmonitor,
-// hooks, pager, external diff, signature programs) and never prompts.
+// The only program this mod runs is the local `git`, read-only, with these fixed commands.
+// Scanned repositories are untrusted, so every call switches off each config setting that
+// could make git start another program (fsmonitor, hooks, pager, external diff, signature
+// programs) and never prompts.
 
 /**
  * Put before every git subcommand. Scanned repositories are untrusted, so these switch off
  * each setting their config could use to start a program (fsmonitor, hooks, pager, external
- * diff, signature programs, ssh command, credential helper, askpass) and allow no transport
- * at all, so not even a partial clone's lazy fetch can reach a remote.
+ * diff, signature programs, ssh command, credential helper, askpass). A repository's own
+ * `protocol.<name>.allow` outranks `protocol.allow`, so GIT_ALLOW_PROTOCOL below, which
+ * outranks both, is what allows no transport at all.
  */
 const SAFE_GIT_ARGS = [
   '-c', 'core.fsmonitor=false',
@@ -112,7 +129,16 @@ const SAFE_GIT_ARGS = [
 
 const GIT_OPTIONS = {
   timeoutMs: 15_000,
-  env: { GIT_TERMINAL_PROMPT: '0', GIT_OPTIONAL_LOCKS: '0', GIT_NO_LAZY_FETCH: '1', GIT_ASKPASS: '', SSH_ASKPASS: '' },
+  env: {
+    GIT_TERMINAL_PROMPT: '0',
+    GIT_OPTIONAL_LOCKS: '0',
+    // a partial clone fetches missing objects by itself, from a URL that can be a command;
+    // an older git doesn't know GIT_NO_LAZY_FETCH. 'none' is no protocol's name
+    GIT_ALLOW_PROTOCOL: 'none',
+    GIT_NO_LAZY_FETCH: '1',
+    GIT_ASKPASS: '',
+    SSH_ASKPASS: '',
+  },
 }
 
 /** Whether git can start at all, and its version. */
@@ -156,12 +182,29 @@ async function gitHead($: Engine, cwd: string) {
   )
 }
 
-/** Short hash, subject and age of the last commit. */
+/** Full and short hash, subject and time of the last commit. */
 async function gitLastCommit($: Engine, cwd: string) {
   return $.process.run(
-    ['git', ...SAFE_GIT_ARGS, '-C', cwd, 'log', '-1', '--no-show-signature', '--format=%h %s%x00%cr'],
+    ['git', ...SAFE_GIT_ARGS, '-C', cwd, 'log', '-1', '--no-show-signature', '--format=%h%x00%H%x00%P%x00%s%x00%ct%x00%an%x00', '--'],
     GIT_OPTIONS,
   )
+}
+
+/**
+ * Whether git may read this repository's working files, and the options to do it with. A
+ * filter driver set by the repository itself could run a program during `git status` or
+ * `git diff`, so such a repository's files are never read (`warning` says why). Drivers from
+ * the person's own config (git-lfs, say) are trusted but still switched off (`off`): a
+ * repository's .gitattributes alone could otherwise start them.
+ */
+async function filterCheck($: Engine, path: string): Promise<{ off: string[]; warning: string }> {
+  const filters = await gitFilterConfig($, path)
+  // exit 1 with no output is git's "no such key"; any other failure fails closed
+  const names =
+    filters.exitCode === 0 ? allFilterNames(filters.stdout) : filters.exitCode === 1 && filters.stdout.trim() === '' ? [] : null
+  if (names === null) return { off: [], warning: T.skippedUnchecked }
+  const risky = filters.exitCode === 0 ? untrustedFilters(filters.stdout) : []
+  return risky.length > 0 ? { off: [], warning: T.skippedFilters(risky.length) } : { off: filterOffArgs(names), warning: '' }
 }
 
 function sanitize(repo: RepoInfo): RepoInfo {
@@ -169,8 +212,7 @@ function sanitize(repo: RepoInfo): RepoInfo {
     ...repo,
     branch: clean(repo.branch),
     upstream: clean(repo.upstream),
-    lastCommit: clean(repo.lastCommit),
-    lastCommitAge: clean(repo.lastCommitAge),
+    lastCommit: shorten(clean(repo.lastCommit), 120),
     warning: clean(repo.warning),
     error: clean(repo.error),
   }
@@ -179,42 +221,27 @@ function sanitize(repo: RepoInfo): RepoInfo {
 async function inspectRepo($: Engine, path: string): Promise<RepoInfo> {
   let repo = emptyRepo()
   try {
-    // A filter driver set by the repository itself could run a program during
-    // `git status`, so such a repository gets its branch read without status. Drivers
-    // from the person's own config (git-lfs, say) are trusted but still switched off for
-    // the status call: a repository's .gitattributes alone could otherwise start them.
-    const filters = await gitFilterConfig($, path)
-    // exit 1 with no output is git's "no such key"; any other failure fails closed
-    const isUnchecked =
-      (filters.exitCode !== 0 && !(filters.exitCode === 1 && filters.stdout.trim() === '')) ||
-      (filters.exitCode === 0 && allFilterNames(filters.stdout) === null)
-    const risky = filters.exitCode === 0 ? untrustedFilters(filters.stdout) : []
-    const trustedNames = filters.exitCode === 0 ? allFilterNames(filters.stdout) : []
-    const filterOff = filterOffArgs(trustedNames ?? [])
-
-    if (isUnchecked || risky.length > 0) {
+    const filters = await filterCheck($, path)
+    if (filters.warning) {
       const head = await gitHead($, path)
       repo.branch = head.exitCode === 0 ? head.stdout.trim() : '(detached)'
       repo.isDetached = head.exitCode !== 0
-      repo.warning = isUnchecked
-        ? T.skippedUnchecked
-        : T.skippedFilters(risky.length)
+      repo.warning = filters.warning
     } else {
-      const status = await gitStatus($, path, filterOff)
+      const status = await gitStatus($, path, filters.off)
       if (status.exitCode !== 0) {
         return sanitize({ ...repo, error: status.stderr.trim().split(/\r?\n/)[0] || T.statusFailed })
       }
       repo = parseStatus(status.stdout, repo)
     }
 
-    const last = await gitLastCommit($, path)
-    if (last.exitCode === 0) {
-      const [subject, age] = last.stdout.trim().split('\0')
-      const s = clean(subject ?? '')
-      repo.lastCommit = s.length > 90 ? `${s.slice(0, 89)}…` : s
-      repo.lastCommitAge = age ?? ''
-    } else {
-      repo.lastCommit = T.noCommits
+    const log = await gitLastCommit($, path)
+    const last = log.exitCode === 0 ? parseCommitLines(log.stdout)[0] : undefined
+    if (last) {
+      repo.head = last.full
+      repo.lastHash = last.hash
+      repo.lastCommit = last.subject
+      repo.lastCommitAt = last.at
     }
   } catch (err) {
     repo.error = err instanceof Error ? err.message : String(err)
@@ -239,16 +266,59 @@ async function inspectAll($: Engine, paths: string[]): Promise<RepoInfo[]> {
   return out
 }
 
+// ---------------------------------------------------------------- commits per day
+
+/** The commits of the last 53 weeks on the checked-out branch: a hash and a Unix time per line. */
+async function gitActivity($: Engine, cwd: string, since: string) {
+  return $.process.run(
+    ['git', ...SAFE_GIT_ARGS, '-C', cwd, 'log', `--max-count=${ACTIVITY_MAX_COMMITS}`, '--no-show-signature', `--since=${since}T00:00:00`, '--format=%H %at', '--'],
+    GIT_OPTIONS,
+  )
+}
+
+// the commits behind the charts, by repository and the commit they were read at; a reload reads them again
+const dated: Map<string, { head: string; commits: DatedCommit[] }> = new Map()
+
+/** Reads the commits of `repos` from a shared cursor; several of these run side by side. */
+async function activityWorker($: Engine, repos: { path: string; head: string }[], cursor: { next: number }) {
+  while (cursor.next < repos.length) {
+    const { path, head } = repos[cursor.next++]!
+    const log = await gitActivity($, path, activitySince(Date.now())).catch(() => null)
+    if (log && log.exitCode === 0) dated.set(path, { head, commits: parseDatedCommits(log.stdout) })
+  }
+}
+
+/** Counts commits per day where the checked-out commit changed since they were last counted. */
+async function loadActivity($: Engine, repos: { path: string; head: string }[]) {
+  const born = repos.filter(r => r.head !== '')
+  for (const path of dated.keys()) if (!born.some(r => r.path === path)) dated.delete(path)
+  const stale = born.filter(r => dated.get(r.path)?.head !== r.head)
+  const cursor = { next: 0 }
+  const workers: Promise<void>[] = []
+  for (let i = 0; i < Math.min(GIT_CONCURRENCY, stale.length); i++) workers.push(activityWorker($, stale, cursor))
+  await Promise.all(workers)
+  const known = await read($, activity)
+  const have = born.filter(r => dated.has(r.path))
+  if (stale.length === 0 && isSame(Object.keys(known), have.map(r => r.path))) return
+  const seen = new Set<number>()
+  const next: Record<string, Activity> = {}
+  for (const { path } of have) {
+    const { head, commits } = dated.get(path)!
+    next[path] = countCommits(commits, head, Date.now(), seen)
+  }
+  if (!isSame(known, next)) await update($, activity, () => next)
+}
+
 // ---------------------------------------------------------------- repository details
 //
-// Read only when a row is opened, with the same safety options; nothing here contacts a
+// Read only for an opened repository, with the same safety options; nothing here contacts a
 // remote: "to pull" is measured against the remote-tracking branch as the last `git fetch`
 // left it, and the pane says when that was.
 
-/** The last 8 commits of the checked-out branch. */
+/** The last 10 commits of the checked-out branch, with their parents for the graph. */
 async function gitRecent($: Engine, cwd: string) {
   return $.process.run(
-    ['git', ...SAFE_GIT_ARGS, '-C', cwd, 'log', '-8', '--no-show-signature', '--format=%h%x00%H%x00%s%x00%cr%x00%an%x00', '--'],
+    ['git', ...SAFE_GIT_ARGS, '-C', cwd, 'log', '-10', '--topo-order', '--no-show-signature', '--format=%h%x00%H%x00%P%x00%s%x00%ct%x00%an%x00', '--'],
     GIT_OPTIONS,
   )
 }
@@ -256,7 +326,7 @@ async function gitRecent($: Engine, cwd: string) {
 /** Up to 20 commits on the upstream that this branch doesn't have yet (what a pull brings). */
 async function gitIncoming($: Engine, cwd: string) {
   return $.process.run(
-    ['git', ...SAFE_GIT_ARGS, '-C', cwd, 'log', '-20', '--no-show-signature', '--format=%h%x00%H%x00%s%x00%cr%x00%an%x00', 'HEAD..@{upstream}', '--'],
+    ['git', ...SAFE_GIT_ARGS, '-C', cwd, 'log', '-20', '--no-show-signature', '--format=%h%x00%H%x00%P%x00%s%x00%ct%x00%an%x00', 'HEAD..@{upstream}', '--'],
     GIT_OPTIONS,
   )
 }
@@ -264,7 +334,7 @@ async function gitIncoming($: Engine, cwd: string) {
 /** Up to 20 commits on this branch that the upstream doesn't have yet (what a push sends). */
 async function gitOutgoing($: Engine, cwd: string) {
   return $.process.run(
-    ['git', ...SAFE_GIT_ARGS, '-C', cwd, 'log', '-20', '--no-show-signature', '--format=%h%x00%H%x00%s%x00%cr%x00%an%x00', '@{upstream}..HEAD', '--'],
+    ['git', ...SAFE_GIT_ARGS, '-C', cwd, 'log', '-20', '--no-show-signature', '--format=%h%x00%H%x00%P%x00%s%x00%ct%x00%an%x00', '@{upstream}..HEAD', '--'],
     GIT_OPTIONS,
   )
 }
@@ -293,6 +363,18 @@ async function gitChangedFiles($: Engine, cwd: string, filterOff: readonly strin
   )
 }
 
+/**
+ * Lines added and removed per file since the last commit, staged or not. It reads working
+ * files like `git status` does, so it runs under the same rule: filter drivers off, and never
+ * in a repository that sets its own.
+ */
+async function gitLineCounts($: Engine, cwd: string, filterOff: readonly string[]) {
+  return $.process.run(
+    ['git', ...SAFE_GIT_ARGS, ...filterOff, '-C', cwd, 'diff', '--no-ext-diff', '--no-textconv', '--find-renames', '--ignore-submodules=all', '--numstat', '-z', 'HEAD', '--'],
+    GIT_OPTIONS,
+  )
+}
+
 /** How many stashes there are (exits non-zero when there are none). */
 async function gitStashCount($: Engine, cwd: string) {
   return $.process.run(
@@ -310,32 +392,53 @@ async function gitDirs($: Engine, cwd: string) {
 }
 
 /**
- * When `git fetch` last wrote FETCH_HEAD, as "3 h ago"; '' when it never has. FETCH_HEAD
- * lives in a worktree's own folder when fetched there, else in the shared one, so the newer
- * of the two counts. A folder on a network path is never looked at.
+ * When `git fetch` last wrote FETCH_HEAD, in ms; 0 when it never has. FETCH_HEAD lives in a
+ * worktree's own folder when fetched there, else in the shared one, so the newer of the two
+ * counts. A folder on a network path is never looked at.
  */
-async function lastFetchAge($: Engine, cwd: string): Promise<string> {
+async function lastFetchTime($: Engine, cwd: string): Promise<number> {
+  let newest = 0
   try {
     const out = await gitDirs($, cwd)
-    if (out.exitCode !== 0) return ''
-    let newest = 0
+    if (out.exitCode !== 0) return 0
     for (const line of out.stdout.split(/\r?\n/)) {
       const dir = line.trim()
       if (!dir || isNetworkPath(dir)) continue
-      const isAbsolute = /^([A-Za-z]:[\\/]|[\\/])/.test(dir)
-      const stat = await $.fs.stat(joinPath(isAbsolute ? dir : joinPath(cwd, dir), 'FETCH_HEAD')).catch(() => undefined)
+      const stat = await $.fs.stat(joinPath(resolveFrom(cwd, dir), 'FETCH_HEAD')).catch(() => undefined)
       if (stat && stat.mtimeMs > newest) newest = stat.mtimeMs
     }
-    return newest ? T.ago(elapsed(newest, Date.now())) : ''
   } catch {
-    return ''
+    // unreadable: the pane then says nothing was fetched
   }
+  return newest
 }
 
 const emptyDetail = (path: string): RepoDetail => ({
-  path, isLoading: true, hasLoaded: false, lastFetchAge: '', upstream: '', ahead: 0, behind: 0,
-  incoming: [], outgoing: [], recent: [], files: [], filesTotal: 0, stashes: 0, error: '',
+  path, hasLoaded: false, fetchedAt: 0, upstream: '', ahead: 0, behind: 0,
+  incoming: [], outgoing: [], recent: [], files: [], filesTotal: 0, added: 0, removed: 0, stashes: 0, error: '',
 })
+
+/** The changed files with their line counts, the largest list the pane shows, and the totals. */
+async function readChanges($: Engine, path: string): Promise<Pick<RepoDetail, 'files' | 'filesTotal' | 'added' | 'removed'>> {
+  const none = { files: [], filesTotal: 0, added: 0, removed: 0 }
+  const filters = await filterCheck($, path)
+  if (filters.warning) return none
+  const [changed, counted] = await Promise.all([
+    gitChangedFiles($, path, filters.off),
+    // no commit to compare with yet, or too long to wait for: the files are listed without counts
+    gitLineCounts($, path, filters.off).catch(() => null),
+  ])
+  if (changed.exitCode !== 0) return none
+  const files = parseChangedFiles(changed.stdout)
+  const counts = counted?.exitCode === 0 ? parseNumstat(counted.stdout) : new Map<string, { added: number; removed: number }>()
+  let added = 0
+  let removed = 0
+  for (const count of counts.values()) {
+    added += count.added
+    removed += count.removed
+  }
+  return { files: files.slice(0, 12).map(file => ({ ...file, ...counts.get(file.raw) })), filesTotal: files.length, added, removed }
+}
 
 /**
  * Reads the opened repository's details. Every write checks that this row is still the
@@ -343,22 +446,18 @@ const emptyDetail = (path: string): RepoDetail => ({
  */
 async function loadDetail($: Engine, path: string) {
   if ((await read($, openRepo)) !== path || skippedRepos.has(path)) return
-  await update($, detail, d => (d && d.path === path ? { ...d, isLoading: true } : emptyDetail(path)))
+  if ((await read($, detail))?.path !== path) await update($, detail, () => emptyDetail(path))
   const next = emptyDetail(path)
   try {
-    const filters = await gitFilterConfig($, path)
-    const canReadStatus = filters.exitCode === 0
-      ? untrustedFilters(filters.stdout).length === 0 && allFilterNames(filters.stdout) !== null
-      : filters.exitCode === 1 && filters.stdout.trim() === ''
-    const [recent, incoming, outgoing, upstream, counts, changed, stash, fetched] = await Promise.all([
+    const [recent, incoming, outgoing, upstream, counts, changes, stash, fetchedAt] = await Promise.all([
       gitRecent($, path),
       gitIncoming($, path),
       gitOutgoing($, path),
       gitUpstreamName($, path),
       gitAheadBehind($, path),
-      canReadStatus ? gitChangedFiles($, path, filterOffArgs(allFilterNames(filters.stdout) ?? [])) : Promise.resolve(null),
+      readChanges($, path),
       gitStashCount($, path),
-      lastFetchAge($, path),
+      lastFetchTime($, path),
     ])
     next.recent = recent.exitCode === 0 ? parseCommitLines(recent.stdout) : []
     next.incoming = incoming.exitCode === 0 ? parseCommitLines(incoming.stdout) : []
@@ -367,31 +466,31 @@ async function loadDetail($: Engine, path: string) {
     const ab = counts.exitCode === 0 ? parseAheadBehind(counts.stdout) : null
     next.ahead = ab?.ahead ?? 0
     next.behind = ab?.behind ?? 0
-    const files = changed && changed.exitCode === 0 ? parseChangedFiles(changed.stdout) : []
-    next.filesTotal = files.length
-    next.files = files.slice(0, 12)
+    Object.assign(next, changes)
     next.stashes = stash.exitCode === 0 ? Number(stash.stdout.trim()) || 0 : 0
-    next.lastFetchAge = fetched
+    next.fetchedAt = fetchedAt
   } catch (err) {
     next.error = clean(err instanceof Error ? err.message : String(err))
   }
-  next.isLoading = false
   next.hasLoaded = true
-  if ((await read($, openRepo)) === path) await update($, detail, () => next)
+  if ((await read($, openRepo)) === path && !isSame(await read($, detail), next)) await update($, detail, () => next)
 }
 
 /** Opens a repository row's details, or closes them when that row is already open. */
 async function toggleDetail($: Engine, path: string) {
   if (skippedRepos.has(path)) return
-  const current = await read($, openRepo)
-  if (current === path) {
-    await update($, openRepo, () => '')
-    await update($, detail, () => null)
+  if ((await read($, openRepo)) === path) {
+    await closeDetail($)
     return
   }
   await update($, openRepo, () => path)
   await update($, detail, () => emptyDetail(path))
   await loadDetail($, path)
+}
+
+async function closeDetail($: Engine) {
+  await update($, openRepo, () => '')
+  await update($, detail, () => null)
 }
 
 // ---------------------------------------------------------------- scan
@@ -436,12 +535,6 @@ async function readCheckFile($: Engine, path: string): Promise<{ state: 'missing
   } catch {
     return { state: 'refused' }
   }
-}
-
-/** A text file's content, or '' when it is missing, refused or unreadable (display uses only). */
-async function readText($: Engine, path: string): Promise<string> {
-  const file = await readCheckFile($, path)
-  return file.state === 'ok' ? file.text : ''
 }
 
 /** Whether `path` itself is a symbolic link, read from its folder's listing (which never follows it). */
@@ -701,10 +794,60 @@ async function currentRoot($: Engine): Promise<{ root: string; session: string }
   return { root: chosen || session, session }
 }
 
+/** Every repository the last scan found, the scanned folder's own first. */
+async function knownRepos($: Engine): Promise<{ path: string; info: RepoInfo | null }[]> {
+  const { root, isRootRepo, rootRepo } = await read($, scan)
+  const rows = (await read($, nodes)).filter(row => row.kind === 'repo')
+  return [...(isRootRepo ? [{ path: root, info: rootRepo }] : []), ...rows.map(row => ({ path: row.path, info: row.repo }))]
+}
+
+/**
+ * The repository the row above the chat box is about: the one Claude last edited a file in,
+ * else the scanned folder's own, else the only one there is; '' for a folder of several.
+ */
+async function focusedRepo($: Engine): Promise<string> {
+  const repos = await knownRepos($)
+  const last = await read($, touched)
+  if (last && repos.some(r => r.path === last)) return last
+  return repos.length === 1 || (await read($, scan)).isRootRepo ? (repos[0]?.path ?? '') : ''
+}
+
+/** Counts the changed lines the row above the chat box shows, unless the open details just did. */
+async function loadLines($: Engine) {
+  const path = (await read($, isBandOn)) ? await focusedRepo($) : ''
+  const info = path ? (await knownRepos($)).find(r => r.path === path)?.info : null
+  let next = null
+  if (info && isDirty(info) && !info.error && !skippedRepos.has(path)) {
+    const open = await read($, detail)
+    const { added, removed } = open?.path === path && open.hasLoaded ? open : await readChanges($, path)
+    next = { path, added, removed }
+  }
+  if (!isSame(await read($, lines), next)) await update($, lines, () => next)
+}
+
+/** Finds the repositories and reads each one's state; what takes longer comes after it. */
 async function scanOnce($: Engine) {
+  const reads = await scanFolder($)
+  if (!reads) return
+  // extras to a list that already stands: one that fails leaves what was there
+  const opened = await read($, openRepo)
+  await Promise.allSettled([opened && reads.length > 0 ? loadDetail($, opened) : undefined, loadActivity($, reads)])
+  await loadLines($).catch(() => undefined)
+}
+
+/** Returns the repositories git may be run in, or null when the folder couldn't be scanned. */
+async function scanFolder($: Engine): Promise<{ path: string; head: string }[] | null> {
   const { root, session } = await currentRoot($)
   const depth = await read($, maxDepth)
-  await update($, scan, s => ({ ...s, root, sessionDir: session, isScanning: true, error: '' }))
+  const before = await read($, scan)
+  if (before.root !== root || before.sessionDir !== session) await update($, scan, s => ({ ...s, root, sessionDir: session }))
+  // another folder was chosen while this one was read: what was found here must not be shown,
+  // or run git, under the other's name
+  const isStale = async () => {
+    if ((await currentRoot($)).root === root && (await read($, scan)).root === root) return false
+    scanner.again = true
+    return true
+  }
   try {
     if (!(await $.fs.exists(root))) throw new Error(T.folderMissing(root))
     const git = await checkGit($)
@@ -714,35 +857,39 @@ async function scanOnce($: Engine) {
     const safePaths = paths.filter(p => !unsafe.has(p))
     const safeInfos = git.problem === 'missing' ? [] : await inspectAll($, safePaths)
     const bySafe = new Map(safePaths.map((p, i) => [p, safeInfos[i]!]))
+    if (await isStale()) return null
     skippedRepos = unsafe
     const infos = git.problem === 'missing' ? [] : paths.map(p => bySafe.get(p) ?? { ...emptyRepo(), error: T.networkGitdir, isNetworkGitdir: true })
     const byPath = new Map(infos.map((info, i) => [paths[i]!, info]))
     const rows = flatten(tree, byPath)
-    await update($, nodes, () => rows)
-    await update($, scan, s => ({
+    if (!isSame(await read($, nodes), rows)) await update($, nodes, () => rows)
+    await update($, scan, s => (s.root !== root ? s : {
       ...s,
       gitVersion: git.version,
       gitProblem: git.problem,
       isRootRepo: tree.isRepo,
       rootRepo: tree.isRepo ? (byPath.get(tree.path) ?? null) : null,
-      isScanning: false,
       scannedAt: Date.now(),
       visited,
       isTruncated,
+      error: '',
     }))
-    // keep an opened row's details current, or close them if the row is gone
-    const opened = await read($, openRepo)
-    if (opened && safePaths.includes(opened)) await loadDetail($, opened)
-    else if (opened) {
-      await update($, openRepo, () => '')
-      await update($, detail, () => null)
+    if (await isStale()) {
+      await update($, nodes, () => [])
+      return null
     }
+    // a folder that is one repository has its details open from the start; an opened row's
+    // are kept current, or closed if the row is gone
+    if (tree.isRepo && paths.length === 1 && !unsafe.has(tree.path)) await update($, openRepo, () => tree.path)
+    const opened = await read($, openRepo)
+    if (opened && !safePaths.includes(opened)) await closeDetail($)
+    return git.problem === 'missing' ? [] : safePaths.map(p => ({ path: p, head: bySafe.get(p)?.head ?? '' }))
   } catch (err) {
+    if (await isStale()) return null
     const message = clean(err instanceof Error ? err.message : String(err))
     await update($, nodes, () => [])
-    await update($, scan, s => ({
-      ...s, isRootRepo: false, rootRepo: null, isScanning: false, scannedAt: Date.now(), error: message,
-    }))
+    await update($, scan, s => ({ ...s, isRootRepo: false, rootRepo: null, scannedAt: Date.now(), error: message }))
+    return null
   }
 }
 
@@ -760,6 +907,7 @@ async function scanLoop($: Engine) {
   }
 }
 
+/** Scans in the background: the pane changes only where something did. */
 function rescan($: Engine): Promise<void> {
   if (scanner.running) {
     scanner.again = true
@@ -769,9 +917,54 @@ function rescan($: Engine): Promise<void> {
   return scanner.running
 }
 
+/** A scan someone asked for: the pane shows that it is running. */
+async function refresh($: Engine) {
+  await update($, isBusy, () => true)
+  try {
+    await rescan($)
+  } finally {
+    await update($, isBusy, () => false)
+  }
+}
+
+// ---------------------------------------------------------------- after an edit
+
+// files Claude edited since the pane last looked
+const edited: Set<string> = new Set()
+
+/** Reads the repositories of the edited files again, without walking the whole folder. */
+async function readEdited($: Engine) {
+  const files = [...edited]
+  edited.clear()
+  const folders = (await knownRepos($)).map(r => r.path).filter(p => !skippedRepos.has(p))
+  const repos = [...new Set(files.map(file => innermostHolder(file, folders)).filter(Boolean))]
+  const last = repos[repos.length - 1]
+  if (!last || (await read($, scan)).gitProblem === 'missing') return
+  if ((await read($, touched)) !== last) await update($, touched, () => last)
+  if (scanner.running) return rescan($)
+  for (const path of repos) {
+    // the edit may have been to the repository's own git folder: check again before git runs
+    if ((await walkTree($, path, 0)).unsafe.size > 0) return rescan($)
+    await readAgain($, path)
+  }
+  await loadLines($)
+}
+
+async function readAgain($: Engine, path: string) {
+  const info = await inspectRepo($, path)
+  const { root, isRootRepo, rootRepo } = await read($, scan)
+  if (isRootRepo && samePath(root, path)) {
+    if (!isSame(rootRepo, info)) await update($, scan, s => ({ ...s, rootRepo: info }))
+  } else if (!isSame((await read($, nodes)).find(row => row.path === path)?.repo, info)) {
+    await update($, nodes, rows => rows.map(row => (row.path === path ? { ...row, repo: info } : row)))
+  }
+  await loadDetail($, path)
+}
+
+// ---------------------------------------------------------------- what a press does
+
 async function rememberRoot($: Engine, root: string) {
-  const stored = await $.store.get(STORE_RECENT)
-  const list = Array.isArray(stored) ? stored.filter((x): x is string => typeof x === 'string') : []
+  const list = await recentRoots($)
   await $.store.set(STORE_RECENT, [root, ...list.filter(x => x !== root)].slice(0, 6))
 }
 
@@ -786,10 +979,11 @@ async function setRoot($: Engine, value: string) {
   await update($, rootChoice, () => root)
   await update($, collapsed, () => [])
   await update($, isEditingRoot, () => false)
-  await update($, openRepo, () => '')
-  await update($, detail, () => null)
+  await closeDetail($)
+  await update($, nodes, () => [])
+  await update($, scan, s => ({ ...s, root: root || s.sessionDir, isRootRepo: false, rootRepo: null, scannedAt: 0, error: '' }))
   if (root) await rememberRoot($, root)
-  await rescan($)
+  await refresh($)
 }
 
 async function toggleFold($: Engine, path: string) {
@@ -798,11 +992,7 @@ async function toggleFold($: Engine, path: string) {
 
 async function changeDepth($: Engine, delta: number) {
   await update($, maxDepth, d => Math.min(10, Math.max(1, d + delta)))
-  await rescan($)
-}
-
-async function copyPath($: Engine, path: string, surface: UiPressArgument['surface']) {
-  await $.ui.copy({ text: path, surface })
+  await refresh($)
 }
 
 /** Puts text on the clipboard of the surface that asked, and says so. */
@@ -813,744 +1003,189 @@ async function copyText($: Engine, text: string, surface: UiPressArgument['surfa
   if (result.isCopied) $.ui.toast(T.copied(shorten(safe, 48)))
 }
 
-/** A pressed row link: scan from that folder, or copy its path. */
-async function rowLinkAction($: Engine, path: string, href: string, surface: UiPressArgument['surface']) {
-  const action = actionOf(href)
-  if (action === 'copy') await copyText($, path, surface)
-  else if (action === 'scan') await setRoot($, path)
+async function openPane($: Engine) {
+  await $.ui.open({ id: PANE, title: T.title })
+}
+
+/** Shows or hides the row above the chat box, for this and later sessions. */
+async function setBand($: Engine, isOn: boolean) {
+  await update($, isBandOn, () => isOn)
+  await $.store.set(STORE_BAND_OFF, !isOn)
+  if (isOn) await loadLines($)
+}
+
+async function hideBand($: Engine) {
+  await setBand($, false)
+  $.ui.toast(T.band.hidden)
+}
+
+/**
+ * Writes a request into the chat box after whatever is there. Nothing is sent: the person
+ * reads it, changes it or deletes it, and presses Enter.
+ */
+async function askClaude($: Engine, what: Ask) {
+  const path = await focusedRepo($)
+  const { root } = await read($, scan)
+  // a folder's name is not the mod's own words: quoted, so it reads as a name and nothing else
+  const folder = (await knownRepos($)).length > 1 ? shorten(clean(pathFrom(root, path)).replace(/`/g, ''), 80) : ''
+  const where = folder ? `\`${folder}\`` : ''
+  // the space keeps it apart from a draft; the draft itself is never read
+  const box = await $.prompt.fill({ text: ` ${T.band.ask[what](where)}`, mode: 'append' })
+  if (!box.isFilled) $.ui.toast(T.band.noChatBox)
 }
 
 // ---------------------------------------------------------------- drawing
 
-function pad2(n: number) {
-  return String(n).padStart(2, '0')
-}
+type Drawn = { surface: string; props: { bodyColumns: number }; viewport?: { columns: number } }
 
-function clockText(ms: number) {
-  if (!ms) return '-'
-  const d = new Date(ms)
-  return `${pad2(d.getHours())}:${pad2(d.getMinutes())}`
-}
+const placeOf = (e: Drawn, isRich: boolean) => ({
+  surface: e.surface,
+  width: e.props.bodyColumns > 0 ? e.props.bodyColumns : (e.viewport?.columns ?? 80),
+  isRich,
+})
 
-function samePath(a: string, b: string) {
-  const norm = (p: string) => p.replace(/[\\/]+$/, '').replace(/\\/g, '/').toLowerCase()
-  return norm(a) === norm(b)
+/** What the row above the chat box says, or null when there is nothing git to say. */
+async function bandModel($: Engine, place: BandModel['place']): Promise<BandModel | null> {
+  const info: ScanInfo = await read($, scan)
+  const repos = await knownRepos($)
+  if (info.gitProblem === 'missing' || repos.length === 0) return null
+  const path = await focusedRepo($)
+  const focused = repos.find(r => r.path === path)?.info
+  if (path && !focused) return null
+  const counts = await read($, activity)
+  const changedLines = await read($, lines)
+  const all = repos.flatMap(r => (r.info ? [r.info] : []))
+  const today = dayNumber(Date.now())
+  return {
+    T,
+    place,
+    today,
+    repo: focused
+      ? {
+          name: repos.length > 1 ? clean(baseName(path)) : '',
+          info: focused,
+          lines: changedLines?.path === path ? changedLines : null,
+        }
+      : null,
+    repos: {
+      count: repos.length,
+      changed: all.filter(isDirty).length,
+      unsynced: all.filter(r => !isDirty(r) && (r.ahead > 0 || r.behind > 0)).length,
+      unread: all.filter(isUnread).length,
+    },
+    days: recentDays(path ? (counts[path] ? [counts[path]] : []) : asOne(Object.values(counts)), today, STRIP_DAYS),
+  }
 }
 
 export const register: Register = (on, options) => {
   T = STRINGS[toLang(options.language)]
 
-  let debounce: { cancel: () => void } | undefined
+  let afterCommand: { cancel: () => void } | undefined
+  let afterEdit: { cancel: () => void } | undefined
 
   on('session.start', async ($, e, next) => {
-    richText = supportsRichText((await $.session.version()).version)
+    // an engine that doesn't say its version gets the plain look, which every one draws
+    richText = await $.session.version().then(v => supportsRichText(v.version), () => false)
     // before Claude can `cd` anywhere
     if (!startDir) await sessionBase($)
+    const isOff = (await $.store.get(STORE_BAND_OFF)) === true
+    await update($, isBandOn, () => !isOff)
     await $.command.register({
       name: 'git-workspace',
       description: T.commandDescription,
     })
-    void $.ui.open({ id: PANE, title: T.title })
-    void rescan($)
+    void openPane($)
+    void refresh($)
     $.clock.every(REFRESH_MS, () => rescan($))
     return next(e)
   })
 
   on('command.run', { command: 'git-workspace' }, async ($, e) => {
     if (e.args.trim()) await setRoot($, e.args)
-    else void rescan($)
-    await $.ui.open({ id: PANE, title: T.title })
+    else void refresh($)
+    await openPane($)
     const { root } = await currentRoot($)
     return { text: T.commandOpened(root) }
   })
 
-  // a Bash call may have switched branches, committed or pulled: refresh shortly after
-  on('tool.call', { tool: 'Bash' }, async ($, e, next) => {
+  // a command may have switched branches, committed or pulled: scan again shortly after
+  on('tool.call', { tool: ['Bash', 'PowerShell'] }, async ($, e, next) => {
     const result = await next(e)
-    debounce?.cancel()
-    debounce = $.clock.after(1500, () => rescan($))
+    afterCommand?.cancel()
+    afterCommand = $.clock.after(AFTER_COMMAND_MS, () => rescan($))
     return result
   })
 
-  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
-    const els = $.ui.resolve(e)
-    const { Box, Text, Button, Link } = els
-    const Input = 'Input' in els ? els.Input : undefined
-    // Decide by surface, not by `'Svg' in els`: the table is completed to every element
-    // name, so a surface without Svg may still hand out one that draws nothing.
-    const hasSvg = e.surface === 'desktop' || e.surface === 'vscode'
-    const Svg = hasSvg && 'Svg' in els ? els.Svg : undefined
-    // desktop has a pointer: row actions float in on hover. Elsewhere they are
-    // drawn on a line of their own while the menu is open, so the keyboard reaches them.
-    const hasHover = e.surface === 'desktop'
+  // an edit changes one repository: read that one again. The file's path says which one.
+  on('tool.call', { tool: ['Edit', 'Write', 'NotebookEdit'] }, async ($, e, next) => {
+    const result = await next(e)
+    const file = 'notebook_path' in e ? e.notebook_path : 'file_path' in e ? e.file_path : ''
+    if (typeof file === 'string' && file !== '') edited.add(file)
+    afterEdit?.cancel()
+    afterEdit = $.clock.after(AFTER_EDIT_MS, () => readEdited($))
+    return result
+  })
 
+  on('ui.render', { component: 'AbovePrompt' }, async ($, e, next) => {
+    if (e.props.hasSurvey || !(await read($, isBandOn))) return next(e)
+    const model = await bandModel($, placeOf(e, richText))
+    if (!model) return next(e)
+    return bandView($.ui.resolve(e) as Els, model, {
+      open: () => openPane($),
+      ask: what => askClaude($, what),
+      hide: () => hideBand($),
+    })
+  })
+
+  on('ui.render', { component: 'Pane', requestId: PANE }, async ($, e) => {
     const info: ScanInfo = await read($, scan)
     const rows: TreeNode[] = await read($, nodes)
-    const dirtyOnly = await read($, onlyDirty)
-    const folded = new Set(await read($, collapsed))
-    const depth = await read($, maxDepth)
+    const counts: Record<string, Activity> = await read($, activity)
     const isMenuOpen = await read($, isEditingRoot)
     const opened = await read($, openRepo)
-    const readDetail: RepoDetail | null = opened ? await read($, detail) : null
-    const openDetail = readDetail && readDetail.path === opened ? readDetail : null
-    const recent = isMenuOpen ? (await recentRoots($)).filter(p => !samePath(p, info.root)) : []
-
-    const counts = subtreeCounts(rows)
-    const shown = visibleRows(rows, folded, dirtyOnly)
-    const allRepos = [...rows.map(row => row.repo), info.rootRepo].filter((r): r is RepoInfo => r !== null)
-    const repoCount = rows.filter(row => row.kind === 'repo').length + (info.isRootRepo ? 1 : 0)
-    const dirtyTotal = allRepos.filter(isDirty).length
-    const syncOnly = allRepos.filter(r => !isDirty(r) && (r.ahead > 0 || r.behind > 0)).length
-    const syncTotal = allRepos.filter(r => r.ahead > 0 || r.behind > 0).length
-    const cleanTotal = Math.max(0, allRepos.length - dirtyTotal - syncOnly)
-    const isSessionRoot = info.root !== '' && samePath(info.root, info.sessionDir)
-    const foldable = rows.filter(row => row.hasChildren).map(row => row.path)
-
-    // Layout rule: one line of text is ONE Text (nested Texts inside it for color). The
-    // only neighbours on a line are fixed-size icons and buttons, so nothing shrinks into a
-    // one-character column; a Text that owns its line truncates instead.
-    const width = e.props.bodyColumns > 0 ? e.props.bodyColumns : (e.viewport?.columns ?? 80)
-    const isNarrow = width < NARROW_COLUMNS
-    const indentOf = (depth: number) => Math.min(depth * 2, Math.floor(width / 4))
-    const HOVER_BG = 'rgba(127, 127, 127, 0.14)'
-    const INSET_BG = 'rgba(127, 127, 127, 0.08)'
-    // a hover background only where there is a pointer
-    const hoverRow = hasHover ? { hover: { backgroundColor: HOVER_BG } } : {}
-    // text sizes and weights only where the engine knows them; older engines refuse the
-    // whole drawing over one unknown prop, so they get the plain text instead
-    const rt = (props: Pick<TextProps, 'size' | 'weight' | 'tabular' | 'mono'>) => (richText ? props : {})
-    // spacing steps likewise: a step name where the engine knows them, whole cells elsewhere
-    const sp = (step: 'xs' | 'sm' | 'md', cells: number) => (richText ? step : cells)
-
-    const ICON_W = Svg ? 3 : 2 // the icon's column, with a little air before the label
-    // the fold chevron's column; a flat list has nothing to fold, so it keeps one cell of air
-    // every repository row has a details toggle, so the column is there whenever rows are
-    const SLOT = 3
-    const NAME_INDENT = SLOT + ICON_W // secondary lines line up with the name
-
-    const icon = (name: IconName, color: 'subtle' | 'claude' | 'suggestion' | 'warning' = 'subtle') => (
-      <Box flexShrink={0} width={ICON_W}>
-        {Svg ? <Svg source={ICONS[name].source} alt={name} width={14} height={14} /> : <Text color={color}>{ICONS[name].glyph}</Text>}
-      </Box>
+    const openDetail: RepoDetail | null = await read($, detail)
+    return paneView(
+      $.ui.resolve(e) as Els,
+      {
+        T,
+        place: placeOf(e, richText),
+        seat: e.props.placement,
+        now: Date.now(),
+        info,
+        rows,
+        activity: counts,
+        opened,
+        detail: openDetail?.path === opened ? openDetail : null,
+        folded: new Set(await read($, collapsed)),
+        isOnlyChanged: await read($, onlyDirty),
+        isMenuOpen,
+        isBandOn: await read($, isBandOn),
+        isBusy: await read($, isBusy),
+        depth: await read($, maxDepth),
+        recentRoots: isMenuOpen ? (await recentRoots($)).filter(p => !samePath(p, info.root)).slice(0, 5) : [],
+      },
+      {
+        refresh: () => refresh($),
+        toggleOnlyChanged: () => update($, onlyDirty, v => !v),
+        toggleMenu: () => update($, isEditingRoot, v => !v),
+        toggleBand: async () => setBand($, !(await read($, isBandOn))),
+        toggleRepo: path => toggleDetail($, path),
+        toggleFold: path => toggleFold($, path),
+        toggleAll: paths => update($, collapsed, list => (list.length > 0 ? [] : [...paths])),
+        changeDepth: delta => changeDepth($, delta),
+        setRoot: path => setRoot($, path),
+        copy: (text, surface) => copyText($, text, surface),
+      },
     )
-
-    const heading = (label: string, right?: string) => (
-      <Box flexDirection="row" justifyContent="space-between" marginBottom={sp('xs', 0)}>
-        <Text {...rt({ size: 'caption', weight: 'semibold' })} dimColor wrap="truncate-end">
-          {label}
-        </Text>
-        {right ? (
-          <Box flexShrink={0}>
-            <Text {...rt({ size: 'caption', tabular: true })} dimColor>
-              {right}
-            </Text>
-          </Box>
-        ) : null}
-      </Box>
-    )
-
-    const shortBranch = (branch: string, max: number) => (branch.length > max ? `${branch.slice(0, max - 1)}…` : branch)
-
-    // branch, sync and change chips, as Texts to nest inside one line's Text (no glyph:
-    // the caller draws the branch icon beside it)
-    const summaryParts = (r: RepoInfo, branchMax: number) =>
-      r.error ? (
-        <Text color="error">✕ {r.error}</Text>
-      ) : (
-        <Text>
-          <Text color={r.isDetached ? 'warning' : 'suggestion'}>{shortBranch(r.branch, branchMax)}</Text>
-          {r.ahead ? <Text color="success"> ↑{r.ahead}</Text> : null}
-          {r.behind ? <Text color="warning"> ↓{r.behind}</Text> : null}
-          {!r.upstream && !r.isDetached ? <Text color="subtle"> {T.local}</Text> : null}
-          {r.warning ? (
-            <Text color="warning"> ⚠</Text>
-          ) : isDirty(r) ? (
-            <Text>
-              {r.conflicts ? <Text color="error"> !{r.conflicts}</Text> : null}
-              {r.staged ? <Text color="success"> +{r.staged}</Text> : null}
-              {r.unstaged ? <Text color="warning"> ~{r.unstaged}</Text> : null}
-              {r.untracked ? <Text color="subtle"> ?{r.untracked}</Text> : null}
-            </Text>
-          ) : (
-            <Text color="success"> ✓</Text>
-          )}
-        </Text>
-      )
-
-    // roughly how many cells the inline status takes, to decide whether it fits
-    const summaryLength = (r: RepoInfo, branchMax: number) =>
-      Math.min(r.branch.length, branchMax) +
-      (r.ahead ? String(r.ahead).length + 2 : 0) +
-      (r.behind ? String(r.behind).length + 2 : 0) +
-      (!r.upstream && !r.isDetached ? T.local.length + 1 : 0) +
-      (isDirty(r)
-        ? [r.conflicts, r.staged, r.unstaged, r.untracked].filter(Boolean).reduce((n, v) => n + String(v).length + 2, 0)
-        : 2) +
-      ICON_W
-
-    // Alignment rule: every indent is a fixed-width empty cell in a row, the same kind of
-    // cell the chevron and the icon sit in. Padding is never used to indent: a surface may
-    // size it by the text size of what it holds, so captions and body text drift apart.
-    const gutter = (cells: number, key?: string) =>
-      cells > 0 ? <Box key={key} width={cells} flexShrink={0} /> : null
-
-    // the status on a line of its own: branch icon, then the chips
-    const summaryLine = (r: RepoInfo, indent: number) => (
-      <Box flexDirection="row">
-        {gutter(indent)}
-        {r.error ? null : icon('branch', 'suggestion')}
-        <Box flexGrow={1} flexShrink={1} minWidth={0}>
-          <Text {...rt({ size: 'footnote' })} wrap="truncate-end">
-            {summaryParts(r, 40)}
-          </Text>
-        </Box>
-      </Box>
-    )
-
-    const commitLine = (r: RepoInfo, indent: number, trailing?: RenderChildren) => (
-      <Box flexDirection="column">
-        <Box flexDirection="row" alignItems="center">
-          {gutter(indent)}
-          <Box flexGrow={1} flexShrink={1} minWidth={0}>
-            <Text {...rt({ size: 'caption' })} dimColor wrap="truncate-end">
-              {r.lastCommitAge ? `${r.lastCommitAge} · ` : ''}
-              {r.lastCommit || ' '}
-            </Text>
-          </Box>
-          {trailing ?? null}
-        </Box>
-        {r.warning ? (
-          <Box flexDirection="row">
-            {gutter(indent)}
-            <Box flexGrow={1} flexShrink={1} minWidth={0}>
-              <Text {...rt({ size: 'caption' })} color="warning" wrap="truncate-end">
-                {r.warning}
-              </Text>
-            </Box>
-          </Box>
-        ) : null}
-      </Box>
-    )
-
-    // Desktop row actions: two text-sized links in a slot that always keeps its width
-    // and shows on hover, so nothing overlaps, reflows or changes height.
-    const Markdown = 'Markdown' in els ? els.Markdown : undefined
-    const ACTION_W = 6
-    const actionLinks = (path: string, isRepo: boolean) =>
-      hasHover && Markdown ? (
-        <Box flexShrink={0} width={ACTION_W} flexDirection="row" justifyContent="flex-end">
-          <Box display="none" hover={{ display: 'flex' }}>
-            <Markdown
-              key={`act:${path}`}
-              text={isRepo ? `[⤴](${actionHref(path, 'scan')})  [⧉](${actionHref(path, 'copy')})` : `[⤴](${actionHref(path, 'scan')})`}
-              onLinkPress={(link, press) => rowLinkAction($, path, link.href, press.surface)}
-            />
-          </Box>
-        </Box>
-      ) : null
-
-    const actionButtons = (path: string, isRepo: boolean) => [
-      <Button key={`root:${path}`} label={T.setRoot} variant="secondary" onPress={() => setRoot($, path)} />,
-      isRepo ? (
-        <Button key={`copy:${path}`} label={T.copy} variant="secondary" onPress={press => copyPath($, path, press.surface)} />
-      ) : null,
-    ]
-
-    // ---- the details of an opened repository row
-    // a hover-only ⧉ in a slot that always keeps its width: copies `text`, moves nothing
-    const copySlot = (key: string, text: string) =>
-      hasHover && Markdown ? (
-        <Box flexShrink={0} width={3} flexDirection="row" justifyContent="flex-end">
-          <Box display="none" hover={{ display: 'flex' }}>
-            <Markdown key={key} text={`[⧉](${actionHref(info.root || '/', 'copy')})`} onLinkPress={(_, press) => copyText($, text, press.surface)} />
-          </Box>
-        </Box>
-      ) : null
-
-    const commitRow = (c: { hash: string; full: string; subject: string; age: string }, keyPrefix: string) => (
-      <Box key={`${keyPrefix}:${c.hash}`} flexDirection="row" {...hoverRow}>
-        <Box flexGrow={1} flexShrink={1} minWidth={0}>
-          <Text {...rt({ size: 'caption' })} wrap="truncate-end">
-            <Text color="subtle" {...rt({ mono: true })}>
-              {c.hash}
-            </Text>{' '}
-            {c.subject}
-          </Text>
-        </Box>
-        <Box flexShrink={0} marginLeft={1}>
-          <Text {...rt({ size: 'caption' })} dimColor>
-            {c.age}
-          </Text>
-        </Box>
-        {copySlot(`copy-hash:${keyPrefix}:${c.hash}`, c.full || c.hash)}
-      </Box>
-    )
-
-    const fileColor = (code: string): 'success' | 'warning' | 'error' | 'subtle' =>
-      code === '??' ? 'subtle' : code.includes('U') || code === 'AA' || code === 'DD' ? 'error' : code[0] !== ' ' ? 'success' : 'warning'
-
-    const syncLine = (r: RepoInfo, d: RepoDetail) => {
-      const parts = r.isDetached ? (
-        <Text color="warning">{T.detachedHead}</Text>
-      ) : d.recent.length === 0 ? (
-        <Text color="subtle">{T.noCommitsYet}</Text>
-      ) : !d.upstream ? (
-        <Text color="subtle">{T.noUpstream}</Text>
-      ) : d.ahead && d.behind ? (
-        <Text>
-          <Text color="warning">{T.diverged}</Text>
-          <Text color="warning"> · {T.toPull(d.behind)}</Text>
-          <Text color="success"> · {T.toPush(d.ahead)}</Text>
-        </Text>
-      ) : d.behind ? (
-        <Text color="warning">{T.toPull(d.behind)}</Text>
-      ) : d.ahead ? (
-        <Text color="success">{T.toPush(d.ahead)}</Text>
-      ) : (
-        <Text color="success">✓ {T.upToDate(d.upstream)}</Text>
-      )
-      return (
-        <Box flexDirection="column">
-          <Text {...rt({ size: 'footnote', weight: 'medium' })} wrap="truncate-end">
-            {parts}
-          </Text>
-          {d.upstream ? (
-            <Text {...rt({ size: 'caption' })} dimColor wrap="truncate-end">
-              {d.lastFetchAge ? T.fetchedAgo(d.lastFetchAge) : T.neverFetched}
-              {d.stashes > 0 ? ` · ${T.stashes(d.stashes)}` : ''}
-            </Text>
-          ) : d.stashes > 0 ? (
-            <Text {...rt({ size: 'caption' })} dimColor>
-              {T.stashes(d.stashes)}
-            </Text>
-          ) : null}
-        </Box>
-      )
-    }
-
-    const countLabel = (total: number) => String(total)
-
-    const detailPanel = (r: RepoInfo, d: RepoDetail | null, indent: number) => (
-      <Box flexDirection="row" marginTop={sp('xs', 0)}>
-        {gutter(indent)}
-        <Box flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0} gap={sp('sm', 1)} {...groupProps}>
-        {!d || !d.hasLoaded ? (
-          <Text {...rt({ size: 'caption' })} dimColor>
-            {T.loading}
-          </Text>
-        ) : (
-          [
-            <Box key="sync" flexDirection="column">
-              {syncLine(r, d)}
-            </Box>,
-            d.incoming.length > 0 ? (
-              <Box key="in" flexDirection="column">
-                {heading(T.sectionIncoming, countLabel(d.behind))}
-                {d.incoming.slice(0, 6).map(c => commitRow(c, 'in'))}
-              </Box>
-            ) : null,
-            d.outgoing.length > 0 ? (
-              <Box key="out" flexDirection="column">
-                {heading(T.sectionOutgoing, countLabel(d.ahead))}
-                {d.outgoing.slice(0, 6).map(c => commitRow(c, 'out'))}
-              </Box>
-            ) : null,
-            d.filesTotal > 0 ? (
-              <Box key="files" flexDirection="column">
-                {heading(T.sectionChanges, String(d.filesTotal))}
-                {d.files.map((f, i) => (
-                  <Box key={`file:${i}`} flexDirection="row" {...hoverRow}>
-                    <Box flexGrow={1} flexShrink={1} minWidth={0}>
-                      <Text {...rt({ size: 'caption' })} wrap="truncate-middle">
-                        <Text color={fileColor(f.code)} {...rt({ mono: true })}>
-                          {f.code.replace(/ /g, '·')}
-                        </Text>{' '}
-                        {f.path}
-                      </Text>
-                    </Box>
-                    {copySlot(`copy-file:${i}`, f.raw)}
-                  </Box>
-                ))}
-                {d.filesTotal > d.files.length ? (
-                  <Text {...rt({ size: 'caption' })} dimColor>
-                    {T.moreFiles(d.filesTotal - d.files.length)}
-                  </Text>
-                ) : null}
-              </Box>
-            ) : null,
-            d.recent.length > 0 ? (
-              <Box key="recent" flexDirection="column">
-                {heading(T.sectionRecentCommits)}
-                {d.recent.map(c => commitRow(c, 'recent'))}
-              </Box>
-            ) : null,
-            d.error ? (
-              <Text key="err" {...rt({ size: 'caption' })} color="error">
-                {d.error}
-              </Text>
-            ) : null,
-          ]
-        )}
-        </Box>
-      </Box>
-    )
-
-    const INLINE_BRANCH_MAX = 16
-    const row = (node: TreeNode, index: number) => {
-      const c = counts.get(node.path) ?? { repos: 0, changed: 0 }
-      const isRepo = node.kind === 'repo'
-      const isFolded = folded.has(node.path)
-      const isOpen = isRepo && opened === node.path
-      const below = isRepo ? c.repos - 1 : c.repos
-      const belowChanged = isRepo && node.repo && needsAttention(node.repo) ? c.changed - 1 : c.changed
-      const prev = shown[index - 1]
-      const isGroupEdge = node.depth === 0 && index > 0 && (node.hasChildren || prev?.hasChildren === true || (prev?.depth ?? 0) > 0)
-      // the status sits at the right end of the name line only when it leaves the name
-      // at least 12 cells; otherwise (and for errors) it gets a line of its own
-      const nameRoom = width - indentOf(node.depth) - NAME_INDENT
-      const isInlineSummary =
-        !isNarrow && node.repo !== null && !node.repo.error && nameRoom - summaryLength(node.repo, INLINE_BRANCH_MAX) - 1 >= 12
-      const kindIcon: IconName = !isRepo ? 'folder' : node.gitKind === 'repo' ? 'repo' : node.gitKind
-      return (
-        <Box
-          key={`row:${node.path}`}
-          flexDirection="row"
-          paddingY={hasHover ? 0 : sp('xs', 0)}
-          marginTop={!hasHover && isGroupEdge ? 1 : !isRepo && index > 0 ? sp('sm', 0) : 0}
-          {...(isRepo ? hoverRow : {})}
-        >
-          {gutter(indentOf(node.depth))}
-          <Box flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0} gap={isRepo && hasHover ? sp('xs', 0) : 0} {...(isRepo ? itemCard : {})}>
-          <Box flexDirection="row" alignItems="center">
-            <Box width={SLOT} flexShrink={0} alignItems="center">
-              {isRepo && !node.repo?.isNetworkGitdir ? (
-                <Button
-                  key={`open:${node.path}`}
-                  label={isOpen ? '▾' : '▸'}
-                  plain
-                  dimColor={!isOpen}
-                  onPress={() => toggleDetail($, node.path)}
-                />
-              ) : node.hasChildren ? (
-                <Button key={`fold:${node.path}`} label={isFolded ? '▸' : '▾'} plain dimColor onPress={() => toggleFold($, node.path)} />
-              ) : (
-                <Text> </Text>
-              )}
-            </Box>
-            {icon(kindIcon, isRepo ? 'claude' : 'subtle')}
-            <Box flexGrow={1} flexShrink={1} minWidth={0}>
-              <Text wrap="truncate-end">
-                <Text {...rt({ weight: isRepo ? 'medium' : 'regular' })}>{node.label}</Text>
-                {isRepo && node.gitKind !== 'repo' ? (
-                  <Text {...rt({ size: 'caption' })} dimColor>
-                    {' '}
-                    {node.gitKind}
-                  </Text>
-                ) : null}
-                {isFolded && below > 0 ? (
-                  <Text {...rt({ size: 'caption' })} dimColor>
-                    {'  '}
-                    {T.reposBelow(below)}
-                    {belowChanged > 0 ? <Text color="warning"> · {T.changedBelow(belowChanged)}</Text> : null}
-                  </Text>
-                ) : null}
-              </Text>
-            </Box>
-            {isInlineSummary && node.repo ? (
-              // fixed-size neighbour, sized to fit above: it keeps its width, the name truncates
-              <Box flexShrink={0} marginLeft={1} flexDirection="row" alignItems="center">
-                {icon('branch', 'suggestion')}
-                <Text {...rt({ size: 'footnote' })}>{summaryParts(node.repo, INLINE_BRANCH_MAX)}</Text>
-              </Box>
-            ) : null}
-            {node.repo ? null : actionLinks(node.path, false)}
-          </Box>
-          {!isInlineSummary && node.repo ? summaryLine(node.repo, NAME_INDENT) : null}
-          {node.repo ? commitLine(node.repo, NAME_INDENT, actionLinks(node.path, true)) : null}
-          {isOpen && node.repo ? detailPanel(node.repo, openDetail, NAME_INDENT) : null}
-          {!hasHover && isMenuOpen ? (
-            <Box flexDirection="row">
-              {gutter(NAME_INDENT)}
-              <Box flexDirection="row" flexWrap="wrap" gap={1}>
-                {actionButtons(node.path, isRepo)}
-              </Box>
-            </Box>
-          ) : null}
-          </Box>
-        </Box>
-      )
-    }
-
-    const headerButtons = (
-      <Box flexDirection="row" gap={1} flexShrink={0}>
-        <Button key="refresh" label={T.refresh} hotkey="r" variant="secondary" onPress={() => rescan($)}>
-          ⟳
-        </Button>
-        <Button
-          key="filter"
-          label={dirtyOnly ? `✓ ${T.changedOnly}` : T.changedOnly}
-          hotkey="f"
-          variant="secondary"
-          onPress={() => update($, onlyDirty, v => !v)}
-        />
-        <Button
-          key="menu"
-          label={T.menu}
-          hotkey="p"
-          variant="secondary"
-          onPress={() => update($, isEditingRoot, v => !v)}
-        >
-          {isMenuOpen ? '✕' : '⋯'}
-        </Button>
-      </Box>
-    )
-
-    const rootOpen = opened === info.root
-    const rootLine = (
-      <Box flexDirection="row" alignItems="center">
-        <Box width={SLOT} flexShrink={0} alignItems="center">
-          {info.isRootRepo && info.rootRepo && !info.rootRepo.isNetworkGitdir ? (
-            <Button
-              key="open:(root)"
-              label={rootOpen ? '▾' : '▸'}
-              plain
-              dimColor={!rootOpen}
-              onPress={() => toggleDetail($, info.root)}
-            />
-          ) : (
-            <Text> </Text>
-          )}
-        </Box>
-        {icon(info.isRootRepo ? 'repo' : 'folder', info.isRootRepo ? 'claude' : 'subtle')}
-        <Box flexGrow={1} flexShrink={1} minWidth={0}>
-          <Text {...rt({ weight: 'semibold' })} wrap="truncate-end">
-            {clean(baseName(info.root)) || T.computing}
-          </Text>
-        </Box>
-      </Box>
-    )
-
-    const statsText = (
-      <Text {...rt({ size: 'footnote' })} dimColor wrap="truncate-end">
-        {T.repos(repoCount)}
-        {dirtyTotal ? <Text color="warning"> · {T.changed(dirtyTotal)}</Text> : null}
-        {syncTotal ? <Text color="suggestion"> · {T.unsynced(syncTotal)}</Text> : null}
-        {' · '}
-        {info.isScanning ? T.scanning : clockText(info.scannedAt)}
-      </Text>
-    )
-
-    // the settings group: an inset block on desktop, a framed one where there is no fill
-    const groupProps = hasHover
-      ? { borderStyle: 'round', borderDimColor: true, backgroundColor: INSET_BG, paddingX: sp('md', 1), paddingY: sp('sm', 0) }
-      : { borderStyle: 'round', borderDimColor: true, paddingX: 1 }
-
-    // one repository = one card on desktop; cards sit apart in a plain list. The terminal,
-    // where a frame costs two rows each, keeps a single framed list instead.
-    const itemCard = hasHover
-      ? { borderStyle: 'round', borderDimColor: true, backgroundColor: INSET_BG, paddingX: sp('md', 1), paddingY: sp('sm', 0) }
-      : {}
-    const listProps = hasHover ? { gap: sp('sm', 0) } : groupProps
-
-    const legendKinds = Svg ? (
-      <Box flexDirection="row" flexWrap="wrap" columnGap={2}>
-        {(['repo', 'folder', 'worktree', 'submodule', 'branch'] as const).map(name => (
-          <Box key={`legend:${name}`} flexDirection="row" flexShrink={0} alignItems="center">
-            {icon(name)}
-            <Text {...rt({ size: 'caption' })} dimColor>
-              {T.legendIcon[name]}
-            </Text>
-          </Box>
-        ))}
-      </Box>
-    ) : (
-      <Text {...rt({ size: 'caption' })} dimColor>
-        {T.legendKinds}
-      </Text>
-    )
-
+  }).catch(async ($, e) => {
+    // an engine that refuses the drawing still shows each repository's branch, in plain lines
+    const { Box, Text } = $.ui.resolve(e)
+    const repos = await knownRepos($)
     return (
-      <Box flexDirection="column" gap={sp('md', 1)}>
-        {/* toolbar: the section name at left, the three controls at right */}
-        <Box flexDirection="row" alignItems="center" justifyContent="space-between" flexWrap="wrap" gap={1}>
-          <Box flexGrow={1} flexShrink={1} minWidth={0}>
-            {heading(isSessionRoot ? `${T.sectionWorkspace} · ${T.sessionFolder.toUpperCase()}` : T.sectionWorkspace)}
-          </Box>
-          {headerButtons}
-        </Box>
-
-        {/* WORKSPACE card: where we are and a status bar */}
-        <Box flexDirection="column" gap={sp('sm', 1)} {...groupProps}>
-          {/* 1. where: name and path */}
-          <Box flexDirection="column">
-            {rootLine}
-            <Box flexDirection="row">
-              {gutter(NAME_INDENT)}
-              <Box flexGrow={1} flexShrink={1} minWidth={0}>
-                <Text {...rt({ size: 'caption' })} dimColor wrap="truncate-middle">
-                  {clean(info.root)}
-                </Text>
-              </Box>
-            </Box>
-          </Box>
-          {/* 2. the root repository's state */}
-          {info.isRootRepo && info.rootRepo ? (
-            <Box flexDirection="column">
-              {summaryLine(info.rootRepo, NAME_INDENT)}
-              {info.rootRepo.lastCommit || info.rootRepo.warning ? commitLine(info.rootRepo, NAME_INDENT) : null}
-              {rootOpen ? detailPanel(info.rootRepo, openDetail, NAME_INDENT) : null}
-            </Box>
-          ) : null}
-          {/* 3. everything under it, in one bar and one line, on the name's column */}
-          <Box flexDirection="row">
-            {gutter(NAME_INDENT)}
-            <Box flexDirection="column" flexGrow={1} flexShrink={1} minWidth={0} gap={sp('xs', 0)}>
-              {Svg && allRepos.length > 0 ? (
-                <Svg
-                  source={statusBar(cleanTotal, dirtyTotal, syncOnly)}
-                  alt={T.statusBarAlt(cleanTotal, dirtyTotal, syncOnly)}
-                  height={4}
-                />
-              ) : null}
-              {statsText}
-              {info.isTruncated ? (
-                <Text {...rt({ size: 'footnote' })} color="warning">
-                  {T.truncated(info.visited)}
-                </Text>
-              ) : null}
-              {info.error ? (
-                <Text {...rt({ size: 'footnote' })} color="error">
-                  {info.error}
-                </Text>
-              ) : null}
-            </Box>
-          </Box>
-        </Box>
-
-        {/* git missing or too old: say so plainly, with where to get it */}
-        {info.gitProblem ? (
-          <Box flexDirection="column" {...groupProps}>
-            <Box flexDirection="row" alignItems="center">
-              {icon('warning', 'warning')}
-              <Box flexGrow={1} flexShrink={1} minWidth={0}>
-                <Text color="warning" {...rt({ weight: 'semibold' })}>
-                  {info.gitProblem === 'missing'
-                    ? T.gitMissingTitle.replace(/^⚠ /, '')
-                    : T.gitOldTitle(info.gitVersion, MIN_GIT.join('.')).replace(/^⚠ /, '')}
-                </Text>
-              </Box>
-            </Box>
-            <Text {...rt({ size: 'footnote' })}>{info.gitProblem === 'missing' ? T.gitMissingBody : T.gitOldBody}</Text>
-            <Box flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
-              <Link href="https://git-scm.com/downloads" label={T.gitDownload} />
-              <Button key="git-recheck" label={T.checkAgain} variant="secondary" onPress={() => rescan($)} />
-            </Box>
-          </Box>
-        ) : null}
-
-        {/* settings, folded away behind ⋯ */}
-        {isMenuOpen ? (
-          <Box flexDirection="column" gap={sp('md', 1)} {...groupProps}>
-            <Box flexDirection="column" gap={sp('xs', 0)}>
-              {heading(T.sectionScanFolder)}
-              {Input ? (
-                <Box width="100%" flexDirection="column">
-                <Input
-                  key="root-input"
-                  placeholder={T.rootPlaceholder}
-                  value={info.root}
-                  submitLabel={T.apply}
-                  onSubmit={value => setRoot($, value)}
-                />
-                </Box>
-              ) : (
-                <Text {...rt({ size: 'footnote' })} dimColor>
-                  {T.rootCommandHint}
-                </Text>
-              )}
-              <Box flexDirection="row" gap={1} flexWrap="wrap">
-                <Button key="session-root" label={T.sessionFolderButton} variant="secondary" onPress={() => setRoot($, '')} />
-                <Button
-                  key="parent-root"
-                  label={T.parentFolderButton}
-                  variant="secondary"
-                  onPress={() => setRoot($, parentOf(info.root || info.sessionDir))}
-                />
-              </Box>
-            </Box>
-
-            {recent.length > 0 ? (
-              <Box flexDirection="column">
-                {heading(T.sectionRecent)}
-                {recent.map(path => (
-                  <Box key={`recent-row:${path}`} flexDirection="column" {...hoverRow}>
-                    <Box flexDirection="row" alignItems="center">
-                      {icon('folder')}
-                      {/* a short fixed label: the folder's own name */}
-                      <Button key={`recent:${path}`} label={clean(baseName(path)) || clean(path)} plain onPress={() => setRoot($, path)} />
-                    </Box>
-                    <Box flexDirection="row">
-                      {gutter(ICON_W)}
-                      <Box flexGrow={1} flexShrink={1} minWidth={0}>
-                        <Text {...rt({ size: 'caption' })} dimColor wrap="truncate-middle">
-                          {clean(parentOf(path))}
-                        </Text>
-                      </Box>
-                    </Box>
-                  </Box>
-                ))}
-              </Box>
-            ) : null}
-
-            <Box flexDirection="column">
-              {heading(T.sectionView)}
-              <Box flexDirection="row" gap={1} alignItems="center" flexWrap="wrap">
-                <Button
-                  key="fold-all"
-                  label={folded.size > 0 ? T.expandAll : T.collapseAll}
-                  variant="secondary"
-                  onPress={() => update($, collapsed, list => (list.length > 0 ? [] : foldable))}
-                />
-                <Box flexShrink={0}>
-                  <Text {...rt({ size: 'footnote' })} dimColor>
-                    {T.depth}
-                  </Text>
-                </Box>
-                <Button key="depth-down" label="−" variant="secondary" onPress={() => changeDepth($, -1)} />
-                <Box flexShrink={0}>
-                  <Text {...rt({ size: 'footnote', tabular: true })}>{depth}</Text>
-                </Box>
-                <Button key="depth-up" label="+" variant="secondary" onPress={() => changeDepth($, 1)} />
-              </Box>
-            </Box>
-
-            <Box flexDirection="column">
-              {heading(T.sectionLegend, T.gitVersion(info.gitVersion))}
-              {legendKinds}
-              <Text {...rt({ size: 'caption' })} dimColor>
-                {T.legendChanges}
-              </Text>
-              {hasHover ? (
-                <Text {...rt({ size: 'caption' })} dimColor>
-                  {T.legendHover}
-                </Text>
-              ) : null}
-            </Box>
-          </Box>
-        ) : null}
-
-        {/* REPOSITORIES card: the tree */}
-        {heading(T.sectionRepos, rows.length ? String(repoCount) : undefined)}
-        <Box flexDirection="column" {...listProps}>
-          {shown.length === 0 && !info.isScanning ? (
-            <Box flexDirection="column" {...(hasHover ? itemCard : {})}>
-              <Text {...rt({ size: 'footnote' })} dimColor>
-                {rows.length === 0 ? (info.isRootRepo ? T.noChildRepos : T.noRepos(depth)) : T.noChangedRepos}
-              </Text>
-            </Box>
-          ) : null}
-          {shown.map(row)}
-        </Box>
+      <Box flexDirection="column">
+        {repos.slice(0, 200).map(r => (
+          <Text key={r.path}>{`${clean(baseName(r.path))}  ${r.info?.error || r.info?.branch || ''}`}</Text>
+        ))}
       </Box>
     )
   })

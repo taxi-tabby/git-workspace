@@ -1,11 +1,11 @@
 name: PR description
 
-# pull_request_target runs this workflow and the checker as they are on main, never the
-# pull request's copy, so a pull request cannot loosen the check that judges it. Nothing
-# from the pull request is checked out or run; its description is read as data from an
-# environment variable, never pasted into a script.
+# GitHub blocks pull_request_target in public repositories by default, so this runs on
+# pull_request, with this file as the pull request has it: look twice at one that edits it.
+# The checker itself is still taken from the base branch. The description is read as data
+# from an environment variable, never pasted into a script.
 on:
-  pull_request_target:
+  pull_request:
     types: [opened, edited, reopened, synchronize, ready_for_review]
 
 permissions:

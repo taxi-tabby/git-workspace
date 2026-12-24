@@ -10,8 +10,11 @@ export type RawNode = {
   children: RawNode[]
 }
 
-export const joinPath = (dir: string, name: string): string =>
-  dir.endsWith('/') || dir.endsWith('\\') ? `${dir}${name}` : `${dir}/${name}`
+/** Joins with the separator the folder's own path uses, so a copied path pastes anywhere. */
+export const joinPath = (dir: string, name: string): string => {
+  if (dir.endsWith('/') || dir.endsWith('\\')) return `${dir}${name}`
+  return `${dir}${/^([A-Za-z]:|\\)/.test(dir) && dir.includes('\\') ? '\\' : '/'}${name}`
+}
 
 export const parentOf = (path: string): string => {
   const trimmed = path.replace(/[\\/]+$/, '')
@@ -28,6 +31,16 @@ export const baseName = (path: string): string => {
   const cut = Math.max(trimmed.lastIndexOf('/'), trimmed.lastIndexOf('\\'))
   return cut < 0 ? trimmed : trimmed.slice(cut + 1)
 }
+
+/** A path to read, not to use: Windows paths with forward slashes, as git writes them. */
+export const shownPath = (path: string): string => {
+  const text = clean(path)
+  return /^([A-Za-z]:|\\\\)/.test(text) ? text.replace(/\\/g, '/') : text
+}
+
+/** An upstream to read: only the remote's name when the branch is called the same there. */
+export const shownUpstream = (upstream: string, branch: string): string =>
+  upstream.endsWith(`/${branch}`) && !upstream.slice(0, -branch.length - 1).includes('/') ? upstream.slice(0, -branch.length - 1) : upstream
 
 /** Strip C0/C1 control characters (terminal escape sequences) from repo-derived text. */
 export const clean = (text: string): string =>
@@ -66,8 +79,10 @@ export const emptyRepo = (): RepoInfo => ({
   unstaged: 0,
   untracked: 0,
   conflicts: 0,
+  head: '',
+  lastHash: '',
   lastCommit: '',
-  lastCommitAge: '',
+  lastCommitAt: 0,
   warning: '',
   error: '',
 })
@@ -79,6 +94,7 @@ export const parseStatus = (stdout: string, repo: RepoInfo): RepoInfo => {
   for (const line of stdout.split(/\r?\n/)) {
     if (line.startsWith('# branch.oid ')) {
       oid = line.slice('# branch.oid '.length)
+      if (/^[0-9a-f]{40,64}$/.test(oid)) next.head = oid
     } else if (line.startsWith('# branch.head ')) {
       const head = line.slice('# branch.head '.length)
       next.isDetached = head === '(detached)'
@@ -169,6 +185,9 @@ export const supportsRichText = (version: string): boolean => {
   return true
 }
 
+/** Whether the repository's changes are unknown, which is not the same as none. */
+export const isUnread = (r: RepoInfo): boolean => r.error !== '' || r.warning !== ''
+
 export const isDirty = (r: RepoInfo): boolean => r.staged + r.unstaged + r.untracked + r.conflicts > 0
 export const needsAttention = (r: RepoInfo): boolean =>
   isDirty(r) || r.ahead > 0 || r.behind > 0 || r.error !== '' || r.warning !== ''
@@ -253,27 +272,26 @@ export const subtreeCounts = (rows: readonly TreeNode[]): Map<string, { repos: n
   return counts
 }
 
-/** Separators for `git log --format`: %x1f between fields, %x1e after each commit. */
-export const LOG_FORMAT = '%h%x00%H%x00%s%x00%cr%x00%an%x00'
-
 /**
- * Reads `git log --format=LOG_FORMAT` into commits. Fields and commits are framed by NUL,
- * which no subject or name can contain, so a crafted message cannot forge a row; a record
- * whose hashes are not hex is dropped.
+ * Reads `git log --format=%h%x00%H%x00%P%x00%s%x00%ct%x00%an%x00` into commits. Fields and
+ * commits are framed by NUL, which no subject or name can contain, so a crafted message
+ * cannot forge a row; reading stops at a record whose hashes are not hex.
  */
 export const parseCommitLines = (stdout: string): CommitLine[] => {
   const fields = stdout.split('\0')
   const out: CommitLine[] = []
-  for (let i = 0; i + 4 < fields.length; i += 5) {
+  for (let i = 0; i + 5 < fields.length; i += 6) {
     const hash = fields[i]!.trim()
     const full = fields[i + 1]!
-    if (!/^[0-9a-f]{4,64}$/.test(hash) || !/^[0-9a-f]{40,64}$/.test(full)) break
+    const parents = fields[i + 2]!.split(' ').filter(p => p !== '')
+    if (!/^[0-9a-f]{4,64}$/.test(hash) || ![full, ...parents].every(h => /^[0-9a-f]{40,64}$/.test(h))) break
     out.push({
       hash,
       full,
-      subject: clean(fields[i + 2]!),
-      age: clean(fields[i + 3]!),
-      author: clean(fields[i + 4]!),
+      parents: parents.slice(0, 8),
+      subject: clean(fields[i + 3]!),
+      at: /^\d{1,12}$/.test(fields[i + 4]!) ? Number(fields[i + 4]) : 0,
+      author: clean(fields[i + 5]!),
     })
   }
   return out
@@ -290,21 +308,63 @@ export const parseChangedFiles = (stdout: string): ChangedFile[] => {
     const entry = parts[i]!
     if (entry.length < 4) continue
     const code = entry.slice(0, 2)
-    files.push({ code: clean(code), path: clean(entry.slice(3)), raw: wellFormed(entry.slice(3)) })
+    files.push({ code: clean(code), path: clean(entry.slice(3)), raw: wellFormed(entry.slice(3)), added: null, removed: null })
     // a rename or copy, in the index or the worktree, is followed by its original path
     if ('RC'.includes(code[0]!) || 'RC'.includes(code[1]!)) i++
   }
   return files
 }
 
-/** Whole minutes, hours or days between two times, for "fetched 3 h ago". */
-export const elapsed = (fromMs: number, nowMs: number): { value: number; unit: 'm' | 'h' | 'd' } => {
+/**
+ * Reads `git diff --find-renames --numstat -z` into lines added and removed per path as git
+ * wrote it. A binary file ("-" for both) has no lines and is left out.
+ */
+export const parseNumstat = (stdout: string): Map<string, { added: number; removed: number }> => {
+  const out = new Map<string, { added: number; removed: number }>()
+  const parts = stdout.split('\0')
+  for (let i = 0; i < parts.length; i++) {
+    const m = /^(\d+|-)\t(\d+|-)\t([\s\S]*)$/.exec(parts[i]!)
+    if (!m) continue
+    // a renamed file has no path here: its old and its new one follow
+    if (m[3] === '') i += 2
+    const path = m[3] || parts[i]
+    if (path && m[1] !== '-') out.set(wellFormed(path), { added: Number(m[1]), removed: Number(m[2]) })
+  }
+  return out
+}
+
+/** A length of time in the one unit that says it best. */
+export type Span = { value: number; unit: 'm' | 'h' | 'd' | 'w' | 'mo' | 'y' }
+
+/** The time between two moments: minutes up to an hour, then hours, days, weeks, months, years. */
+export const elapsed = (fromMs: number, nowMs: number): Span => {
   const minutes = Math.max(0, Math.floor((nowMs - fromMs) / 60_000))
   if (minutes < 60) return { value: minutes, unit: 'm' }
   const hours = Math.floor(minutes / 60)
-  if (hours < 48) return { value: hours, unit: 'h' }
-  return { value: Math.floor(hours / 24), unit: 'd' }
+  if (hours < 24) return { value: hours, unit: 'h' }
+  const days = Math.floor(hours / 24)
+  if (days < 14) return { value: days, unit: 'd' }
+  if (days < 61) return { value: Math.floor(days / 7), unit: 'w' }
+  if (days < 365) return { value: Math.floor(days / 30.5), unit: 'mo' }
+  return { value: Math.floor(days / 365), unit: 'y' }
 }
+
+/** One spelling per path, to compare paths by: forward slashes, no end slash, no case. */
+export const pathKey = (path: string): string => path.replace(/\\/g, '/').replace(/\/+$/, '').toLowerCase()
+
+/** The innermost of `folders` that holds `path` (or is it); '' when none does. */
+export const innermostHolder = (path: string, folders: readonly string[]): string => {
+  const key = `${pathKey(path)}/`
+  let best = ''
+  for (const folder of folders) {
+    if (key.startsWith(`${pathKey(folder)}/`) && pathKey(folder).length > pathKey(best).length) best = folder
+  }
+  return best
+}
+
+/** `path` as seen from `root` ("apps/web"); its own name when it is the root or outside it. */
+export const pathFrom = (root: string, path: string): string =>
+  pathKey(path).startsWith(`${pathKey(root)}/`) ? path.replace(/\\/g, '/').slice(root.replace(/[\\/]+$/, '').length + 1) : baseName(path)
 
 /** A UNC, device or other double-slash path, which Windows would reach over the network. */
 export const isNetworkPath = (path: string): boolean => {
