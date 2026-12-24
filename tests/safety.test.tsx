@@ -134,6 +134,8 @@ test('a folder chosen during a scan is checked before git runs in it, and shows 
   const { ran, clock } = fakeHost(on, {
     dirs: { '/ws': [{ name: '.git', kind: 'dir' }], '/old/place': [{ name: '.git', kind: 'file' }] },
     files: { '/old/place/.git': 'gitdir: //evil/share/x.git\n' },
+    // written without a drive letter: with one it is no absolute path on Linux
+    store: { recentRoots: ['/old/place'] },
     before: args => (isHeld && args.includes(' status ') ? gate : undefined),
   })
   await $.session.start(START)
@@ -144,7 +146,7 @@ test('a folder chosen during a scan is checked before git runs in it, and shows 
   isHeld = true
   const scanning = ui.press({ key: 'refresh' })
   while (!ran.some(args => args.includes(' status '))) await Promise.resolve(await ui.drawn())
-  const choosing = ui.press({ key: 'recent:D:/old/place' })
+  const choosing = ui.press({ key: 'recent:/old/place' })
   while (!(await ui.find({ type: 'Text', text: /^place$/ }))) await Promise.resolve()
   release()
   await Promise.all([scanning, choosing])
