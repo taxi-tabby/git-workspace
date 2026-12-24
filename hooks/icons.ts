@@ -1,80 +1,45 @@
-// Small 16x16 SVG icons for the desktop surface (drawn as images, so the colors are
-// fixed: mid tones that read on both light and dark themes). The terminal has no
-// Svg element and falls back to the glyph beside each icon.
+// Line icons on a 16x16 grid for the desktop, drawn as images. An image can't take the
+// theme's text color, so they are one mid gray that reads on light and dark alike, and only
+// what needs attention has a color. The terminal draws the glyph beside each icon instead.
+import { AMBER, BLUE, GRAY } from './charts'
 
-const svg = (body: string, size = 16) =>
-  `<svg xmlns="http://www.w3.org/2000/svg" width="${size}" height="${size}" viewBox="0 0 16 16">${body}</svg>`
+const line = (body: string, color: string = GRAY): string =>
+  `<svg xmlns="http://www.w3.org/2000/svg" width="16" height="16" viewBox="0 0 16 16" fill="none" stroke="${color}" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round">${body}</svg>`
 
-const GRAY = '#8b949e'
-const ORANGE = '#f0883e'
-const BLUE = '#58a6ff'
-const PURPLE = '#a371f7'
-const YELLOW = '#d29922'
+const REFRESH = '<path d="M13.3 8.3a5.3 5.3 0 1 1-1.5-4l1.7 1.7M13.5 2.9V6h-3.1"/>'
+const BRANCH =
+  '<circle cx="4.6" cy="3.6" r="1.7"/><circle cx="4.6" cy="12.4" r="1.7"/><circle cx="11.6" cy="5" r="1.7"/><path d="M4.6 5.3v5.4M11.6 6.7c0 2.6-2 2.9-4 3-1.6.1-2.7.3-3 1.2"/>'
+const FILTER = '<path d="M2.5 4.2h11M4.7 8h6.6M6.9 11.8h2.2"/>'
+const SLIDERS =
+  '<path d="M2.4 5h5.1M11.5 5h2.1M2.4 11h2.1M8.5 11h5.1"/><circle cx="9.5" cy="5" r="1.8"/><circle cx="6.5" cy="11" r="1.8"/>'
 
-export type IconName = 'folder' | 'repo' | 'worktree' | 'submodule' | 'branch' | 'warning'
+export const ICONS = {
+  folder: { glyph: '▪', source: line('<path d="M2 5V4.4A1.4 1.4 0 0 1 3.4 3h2.3c.4 0 .8.2 1 .5l.7 1h5.2A1.4 1.4 0 0 1 14 5.9v5.7a1.4 1.4 0 0 1-1.4 1.4H3.4A1.4 1.4 0 0 1 2 11.6Z"/>') },
+  repo: { glyph: '◆', source: line('<path d="M3.3 12.3V3.6A1.6 1.6 0 0 1 4.9 2h7.8v12H4.9a1.65 1.65 0 0 1 0-3.3h7.8"/>') },
+  worktree: { glyph: '◇', source: line('<circle cx="8" cy="12.6" r="1.6"/><circle cx="4" cy="3.5" r="1.6"/><circle cx="12" cy="3.5" r="1.6"/><path d="M4 5.1c0 2.3 1.3 2.7 4 2.7s4-.4 4-2.7M8 7.8V11"/>') },
+  submodule: { glyph: '◈', source: line('<rect x="2.3" y="2.3" width="11.4" height="11.4" rx="2.2"/><rect x="5.7" y="5.7" width="4.6" height="4.6" rx="1"/>') },
+  branch: { glyph: '⎇', source: line(BRANCH) },
+  warning: { glyph: '⚠', source: line('<path d="M8 2.6 14.2 13.2H1.8ZM8 6.6v3M8 11.4v.05"/>', AMBER) },
+  refresh: { glyph: '⟳', source: line(REFRESH) },
+  // turns while a refresh someone asked for is running
+  refreshing: {
+    glyph: '⟳',
+    source: line(`<g>${REFRESH}<animateTransform attributeName="transform" type="rotate" from="0 8 8" to="360 8 8" dur="0.9s" repeatCount="indefinite"/></g>`, BLUE),
+  },
+  filter: { glyph: '≡', source: line(FILTER) },
+  filterOn: { glyph: '≡', source: line(FILTER, BLUE) },
+  settings: { glyph: '⋯', source: line(SLIDERS) },
+  settingsOn: { glyph: '✕', source: line(SLIDERS, BLUE) },
+  copy: { glyph: '⧉', source: line('<rect x="5.6" y="5.6" width="8" height="8" rx="1.6"/><path d="M10.4 3.4a1.3 1.3 0 0 0-1.2-1H3.7a1.3 1.3 0 0 0-1.3 1.3v5.5c0 .6.4 1.1 1 1.2"/>') },
+  target: { glyph: '⤴', source: line('<circle cx="8" cy="8" r="3.4"/><path d="M8 1.9v2.7M8 11.4v2.7M1.9 8h2.7M11.4 8h2.7"/>') },
+  open: { glyph: '▾', source: line('<path d="M4.5 6.3 8 9.8l3.5-3.5"/>') },
+  closed: { glyph: '▸', source: line('<path d="M6.3 4.5 9.8 8l-3.5 3.5"/>') },
+} as const satisfies Record<string, { glyph: string; source: string }>
 
-export const ICONS: Record<IconName, { source: string; glyph: string }> = {
-  folder: {
-    glyph: '▪',
-    source: svg(
-      `<path fill="${GRAY}" d="M1.75 2.5h4.1c.4 0 .78.16 1.06.44l.95.95c.1.1.22.15.36.15h6.03c.97 0 1.75.78 1.75 1.75v6.46c0 .97-.78 1.75-1.75 1.75H1.75C.78 14 0 13.22 0 12.25v-8C0 3.28.78 2.5 1.75 2.5Z"/>`,
-    ),
-  },
-  repo: {
-    glyph: '◆',
-    source: svg(
-      `<path fill="${ORANGE}" d="M2 2.5A2.5 2.5 0 0 1 4.5 0h8.75a.75.75 0 0 1 .75.75v12.5a.75.75 0 0 1-.75.75h-2.5a.75.75 0 0 1 0-1.5h1.75v-2h-8a1 1 0 0 0-.71 1.71.75.75 0 1 1-1.07 1.05A2.5 2.5 0 0 1 2 11.5Zm10.5-1h-8a1 1 0 0 0-1 1v6.71A2.5 2.5 0 0 1 4.5 9h8ZM5 12.25a.25.25 0 0 1 .25-.25h3.5a.25.25 0 0 1 .25.25v3.25a.25.25 0 0 1-.4.2l-1.45-1.09a.25.25 0 0 0-.3 0L5.4 15.7a.25.25 0 0 1-.4-.2Z"/>`,
-    ),
-  },
-  worktree: {
-    glyph: '◇',
-    source: svg(
-      `<path fill="${PURPLE}" d="M5 3.25a.75.75 0 1 1-1.5 0 .75.75 0 0 1 1.5 0Zm0 2.12a2.25 2.25 0 1 0-1.5 0v5.26a2.25 2.25 0 1 0 1.5 0V9.5A2.5 2.5 0 0 1 7.5 7h1A3.99 3.99 0 0 0 12.25 4.9a2.25 2.25 0 1 0-1.5-.04A2.49 2.49 0 0 1 8.5 5.5h-1c-.95 0-1.82.33-2.5.88Zm7.25-1.37a.75.75 0 1 1 0-1.5.75.75 0 0 1 0 1.5ZM4.25 12a.75.75 0 1 1 0 1.5.75.75 0 0 1 0-1.5Z"/>`,
-    ),
-  },
-  submodule: {
-    glyph: '◈',
-    source: svg(
-      `<path fill="${BLUE}" d="M0 1.75C0 .78.78 0 1.75 0h12.5C15.22 0 16 .78 16 1.75v12.5A1.75 1.75 0 0 1 14.25 16H1.75A1.75 1.75 0 0 1 0 14.25Zm1.75-.25a.25.25 0 0 0-.25.25v12.5c0 .14.11.25.25.25h12.5a.25.25 0 0 0 .25-.25V1.75a.25.25 0 0 0-.25-.25ZM5 5h6v6H5Z"/>`,
-    ),
-  },
-  branch: {
-    glyph: '⎇',
-    source: svg(
-      `<path fill="${BLUE}" d="M9.5 3.25a2.25 2.25 0 1 1 3 2.12V6A2.5 2.5 0 0 1 10 8.5H6a1 1 0 0 0-1 1v1.13a2.25 2.25 0 1 1-1.5 0V5.37a2.25 2.25 0 1 1 1.5 0v1.84A2.49 2.49 0 0 1 6 7h4a1 1 0 0 0 1-1v-.63A2.25 2.25 0 0 1 9.5 3.25Zm-6 0a.75.75 0 1 0 1.5 0 .75.75 0 0 0-1.5 0Zm8.25-.75a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5ZM4.25 12a.75.75 0 1 0 0 1.5.75.75 0 0 0 0-1.5Z"/>`,
-    ),
-  },
-  warning: {
-    glyph: '⚠',
-    source: svg(
-      `<path fill="${YELLOW}" d="M6.46 1.4a1.75 1.75 0 0 1 3.08 0l6.27 11.15A1.75 1.75 0 0 1 14.27 15H1.73a1.75 1.75 0 0 1-1.54-2.45ZM8 5a.75.75 0 0 0-.75.75v3.5a.75.75 0 0 0 1.5 0v-3.5A.75.75 0 0 0 8 5Zm0 7a1 1 0 1 0 0-2 1 1 0 0 0 0 2Z"/>`,
-    ),
-  },
-}
+export type IconName = keyof typeof ICONS
 
-/**
- * A thin stacked bar: clean, changed and to-sync repositories as a share of all.
- * Drawn as an image that stretches to the pane's width.
- */
-export const statusBar = (clean: number, changed: number, unsynced: number): string => {
-  const total = clean + changed + unsynced
-  const open = '<svg xmlns="http://www.w3.org/2000/svg" width="2000" height="4" viewBox="0 0 100 4" preserveAspectRatio="none">'
-  if (total === 0) return `${open}<rect width="100" height="4" fill="${GRAY}" opacity=".35"/></svg>`
-  const parts: [number, string][] = [
-    [clean, '#3fb950'],
-    [changed, YELLOW],
-    [unsynced, BLUE],
-  ]
-  let x = 0
-  const rects = parts
-    .filter(([n]) => n > 0)
-    .map(([n, color]) => {
-      const w = (n / total) * 100
-      const r = `<rect x="${x.toFixed(2)}" width="${w.toFixed(2)}" height="4" fill="${color}"/>`
-      x += w
-      return r
-    })
-    .join('')
-  // a large intrinsic width: the image box takes it capped at the slot, so the bar spans the pane
-  return `${open}${rects}</svg>`
-}
+const toggle = (track: string, x: number): string =>
+  `<svg xmlns="http://www.w3.org/2000/svg" width="32" height="18" viewBox="0 0 32 18"><rect width="32" height="18" rx="9" ${track}/><circle cx="${x}" cy="9" r="6.6" fill="#fff"/></svg>`
+
+/** An on/off switch, 32 by 18. */
+export const SWITCH = { on: toggle(`fill="${BLUE}"`, 23), off: toggle(`fill="${GRAY}" fill-opacity=".45"`, 9) }

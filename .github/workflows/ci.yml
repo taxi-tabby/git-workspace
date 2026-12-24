@@ -30,7 +30,7 @@ jobs:
       # The plugin CLI that reads the manifest and the hooks module the way the engine
       # does, and runs the tests against the engine itself. Pinned; bump on purpose.
       - name: Install Claude Code
-        run: npm install --global @anthropic-ai/claude-code@2.1.319
+        run: npm install --global @anthropic-ai/claude-code@2.1.355
 
       - name: Validate the plugin and marketplace
         run: claude plugin validate --strict .

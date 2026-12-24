@@ -1,7 +1,7 @@
 {
   "name": "git-workspace",
-  "version": "0.6.5",
-  "description": "A pane beside the chat that shows every git repository under a folder as a tree: branch, ahead/behind, changed files and last commit",
+  "version": "0.7.0",
+  "description": "A pane beside the chat that shows every git repository under a folder: branch, what to push and pull, changed files, commits and a commit heatmap, plus a git status row above the chat box",
   "author": {
     "name": "taxi-tabby",
     "url": "https://github.com/taxi-tabby"
